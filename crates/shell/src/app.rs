@@ -46,6 +46,8 @@ pub enum Tick {
     Look,
     Cover,
     Tip,
+    TrayPopup,
+    TrayCheck,
     WheelTip,
     Cloud,
     Skip,
@@ -177,6 +179,7 @@ pub struct App {
     agents_at: Option<(u64, std::time::SystemTime)>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
+    pub tray_hover: Option<tray::Hover>,
     /// Where it is, on which input window.
     pub pointer: Option<(isize, f32, f32)>,
     /// Where the last event had it, on the desktop.
@@ -298,6 +301,7 @@ impl App {
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
+            tray_hover: None,
             pointer: None,
             last: (0, 0),
             switch_cursor: None,
@@ -643,6 +647,18 @@ impl App {
             }
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
+            Tick::TrayPopup => {
+                if let Some(h) = self.tray_hover.as_mut() {
+                    h.open();
+                }
+            }
+            Tick::TrayCheck => {
+                // A slower client may have opened its own preview after the tooltip appeared.
+                if self.shown.tip.is_some() && self.tray_hover.as_ref().is_some_and(tray::Hover::popup_visible) {
+                    self.shown.tip = None;
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Tick::WheelTip => {
                 if self.shown.wheel.take().is_some() {
                     self.dirty |= topic::VIEW;
@@ -883,7 +899,8 @@ impl App {
             self.activated();
             for s in &self.screens {
                 // A tray app's own popup must be free to appear over Quick settings.
-                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                let hovering = self.tray_hover.is_some() && self.hover.is_some_and(|(w, _, _)| w == s.input);
+                if !hovering && self.tray_menu.as_ref().is_none_or(|menu| menu.input != s.input) {
                     s.raise();
                 }
             }
@@ -1370,6 +1387,7 @@ impl App {
         self.start_over();
     }
     pub fn start_over(&mut self) {
+        self.end_tray_hover();
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
@@ -1633,6 +1651,9 @@ impl App {
                     self.cancel(Tick::WheelTip);
                     self.dirty |= topic::VIEW;
                 }
+                if side != Side::Here && self.hover.is_some_and(|(w, slot, _)| w == self.screens[n].input && slot == Slot::Bar(Island::Tray)) {
+                    self.end_tray_hover();
+                }
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
             }
@@ -1855,6 +1876,7 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        self.end_tray_hover();
         self.clear_tray_menu();
         self.close_menu();
         self.shown.tip = None;
@@ -1900,6 +1922,7 @@ impl App {
         }
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
+        self.end_tray_hover();
         self.clear_tray_menu();
         self.shown.tip = None;
         self.cancel(Tick::Tip);
@@ -2373,6 +2396,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.end_tray_hover();
         self.screen_time();
         self.save();
         audio::stop_listening();

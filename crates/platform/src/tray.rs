@@ -124,7 +124,7 @@ fn parse(b: &[u8]) -> Option<Request> {
     })
 }
 
-/// The icon clicked last and its place on screen.
+/// Last icon under the pointer. The owner can ask for its screen rectangle even before a click.
 struct Clicked {
     hwnd: isize,
     uid: u32,
@@ -552,21 +552,134 @@ pub enum Click {
     Middle,
 }
 
-/// Tell the icon's owner it was clicked at a point on screen. `place`: where the icon itself is.
+fn remember(i: &Icon, place: RECT) {
+    *CLICKED.lock().unwrap() = Some(Clicked { hwnd: i.hwnd, uid: i.uid, guid: i.guid, place });
+}
+
+fn params(i: &Icon, msg: u32, x: i32, y: i32) -> (WPARAM, LPARAM) {
+    if i.version >= 4 {
+        (WPARAM(((y as u16 as usize) << 16) | x as u16 as usize), LPARAM(((i.uid << 16) | msg) as isize))
+    } else {
+        (WPARAM(i.uid as usize), LPARAM(msg as isize))
+    }
+}
+
+fn notify(i: &Icon, msg: u32, x: i32, y: i32) {
+    let (w, l) = params(i, msg, x, y);
+    unsafe {
+        let _ = SendNotifyMessageW(hwnd(i.hwnd), i.callback, w, l);
+    }
+}
+
+/// A hover is independent of the icon image: flashing must not restart it.
+/// Unlike a click this never grants foreground activation to the owner.
+pub struct Hover {
+    icon: Icon,
+    pid: u32,
+    place: RECT,
+    at: (i32, i32),
+    opened: bool,
+}
+
+impl Hover {
+    pub fn enter(i: &Icon, at: (i32, i32), place: RECT) -> Option<Self> {
+        if !(WM_USER..=0xffff).contains(&i.callback) {
+            return None;
+        }
+        let pid = owner_pid(i);
+        if pid == 0 {
+            return None;
+        }
+        remember(i, place);
+        notify(i, WM_MOUSEMOVE, at.0, at.1);
+        Some(Self { icon: i.clone(), pid, place, at, opened: false })
+    }
+
+    pub fn matches(&self, i: &Icon) -> bool {
+        let old = &self.icon;
+        (old.hwnd, old.uid, old.guid, old.callback, old.version) == (i.hwnd, i.uid, i.guid, i.callback, i.version)
+    }
+
+    pub fn moved(&mut self, at: (i32, i32)) {
+        if self.at != at {
+            self.at = at;
+            notify(&self.icon, WM_MOUSEMOVE, at.0, at.1);
+        }
+    }
+
+    pub fn open(&mut self) {
+        if !self.opened && self.icon.version >= 4 && owner_pid(&self.icon) == self.pid {
+            self.opened = true;
+            notify(&self.icon, NIN_POPUPOPEN, self.at.0, self.at.1);
+        }
+    }
+
+    /// Check only on tooltip delivery. A nearby popup from the same program
+    /// should not be obscured by our label. Never inspect its text or controls.
+    pub fn popup_visible(&self) -> bool {
+        struct Query {
+            pid: u32,
+            place: RECT,
+            found: bool,
+        }
+        unsafe extern "system" fn check(h: HWND, data: LPARAM) -> BOOL {
+            unsafe {
+                let q = &mut *(data.0 as *mut Query);
+                if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || crate::wins::pid(h) != q.pid {
+                    return true.into();
+                }
+                let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                if style & WS_POPUP.0 == 0 && ex & WS_EX_TOOLWINDOW.0 == 0 {
+                    return true.into();
+                }
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_ok() && nearby(q.place, r) {
+                    q.found = true;
+                    return false.into();
+                }
+                true.into()
+            }
+        }
+        let mut query = Query { pid: self.pid, place: self.place, found: false };
+        unsafe {
+            let _ = EnumWindows(Some(check), LPARAM(&mut query as *mut _ as isize));
+        }
+        query.found
+    }
+}
+
+fn nearby(i: RECT, r: RECT) -> bool {
+    let margin = (i.bottom - i.top).max(24) * 2;
+    r.right > r.left && r.bottom > r.top && r.left < i.right + margin && r.right > i.left - margin && r.top < i.bottom + margin && r.bottom > i.top - margin
+}
+
+impl Drop for Hover {
+    fn drop(&mut self) {
+        if owner_pid(&self.icon) != self.pid {
+            return;
+        }
+        if self.opened {
+            notify(&self.icon, NIN_POPUPCLOSE, self.at.0, self.at.1);
+        }
+        if self.icon.version < 4 {
+            const WM_MOUSELEAVE: u32 = 0x02a3;
+            notify(&self.icon, WM_MOUSELEAVE, self.at.0, self.at.1);
+        }
+    }
+}
+
+/// Tell the icon's owner it was clicked at a point on screen.
 pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
     unsafe {
         if i.callback == 0 || !IsWindow(Some(hwnd(i.hwnd))).as_bool() {
             return;
         }
-        *CLICKED.lock().unwrap() = Some(Clicked { hwnd: i.hwnd, uid: i.uid, guid: i.guid, place });
+        remember(i, place);
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd(i.hwnd), Some(&mut pid));
         let _ = AllowSetForegroundWindow(pid);
-        let modern = i.version >= 4;
-        let send = |msg: u32| {
-            let (w, l) = if modern { (((y as u16 as usize) << 16) | x as u16 as usize, ((i.uid << 16) | msg) as isize) } else { (i.uid as usize, msg as isize) };
-            let _ = SendNotifyMessageW(hwnd(i.hwnd), i.callback, WPARAM(w), LPARAM(l));
-        };
+        let send = |msg| notify(i, msg, x, y);
         send(WM_MOUSEMOVE);
         match c {
             Click::Left => {
@@ -723,6 +836,71 @@ mod tests {
         }
         assert!(restart.removed.is_empty());
     }
+    #[test]
+    fn tray_hover_notifies_a_real_window_without_clicks() {
+        const CALLBACK: u32 = WM_APP + 44;
+        thread_local! {
+            static EVENTS: RefCell<Vec<(usize,isize)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if msg == CALLBACK {
+                EVENTS.with_borrow_mut(|v| v.push((w.0, l.0)));
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(h, msg, w, l) }
+        }
+        let drain = || EVENTS.with_borrow_mut(std::mem::take);
+        unsafe {
+            let hi = GetModuleHandleW(None).unwrap();
+            let name = w!("SmoothTestTrayHoverReceiver");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: name, ..Default::default() };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let h = CreateWindowExW(Default::default(), name, None, WS_POPUP, 0, 0, 1, 1, None, None, Some(hi.into()), None).unwrap();
+            let place = RECT { left: -100, top: 70, right: -60, bottom: 110 };
+            let mut icon = Icon { hwnd: id(h), uid: 9, callback: CALLBACK, ..Default::default() };
+            {
+                let mut hover = Hover::enter(&icon, (-90, 80), place).unwrap();
+                hover.moved((-90, 80));
+                hover.open();
+                assert_eq!(drain(), [(9, WM_MOUSEMOVE as isize)]);
+            }
+            assert_eq!(drain(), [(9, 0x02a3)]);
+            icon.version = 4;
+            let pack = |msg: u32| ((9 << 16) | msg) as isize;
+            let point = |x: i16| (80usize << 16) | x as u16 as usize;
+            {
+                let mut hover = Hover::enter(&icon, (-90, 80), place).unwrap();
+                hover.moved((-80, 80));
+                hover.open();
+                icon.tip = "updated".into();
+                icon.image = Some(Pixels { w: 1, h: 1, bgra: vec![0; 4] }.into());
+                assert!(hover.matches(&icon));
+                icon.uid += 1;
+                assert!(!hover.matches(&icon));
+                hover.open();
+                assert_eq!(drain(), [(point(-90), pack(WM_MOUSEMOVE)), (point(-80), pack(WM_MOUSEMOVE)), (point(-80), pack(NIN_POPUPOPEN))]);
+            }
+            assert_eq!(drain(), [(point(-80), pack(NIN_POPUPCLOSE))]);
+            // A quick pass across the icon never opens or closes a popup.
+            icon.uid = 9;
+            drop(Hover::enter(&icon, (-90, 80), place));
+            assert_eq!(drain(), [(point(-90), pack(WM_MOUSEMOVE))]);
+            icon.callback = 0;
+            assert!(Hover::enter(&icon, (-90, 80), place).is_none());
+            assert!(drain().is_empty());
+            DestroyWindow(h).unwrap();
+            UnregisterClassW(name, Some(hi.into())).unwrap();
+        }
+    }
+
+    #[test]
+    fn popup_must_be_near_the_icon() {
+        let place = RECT { left: -100, top: 70, right: -60, bottom: 110 };
+        assert!(nearby(place, RECT { left: -300, top: -200, right: -50, bottom: 60 }));
+        assert!(!nearby(place, RECT { left: 100, top: 70, right: 200, bottom: 210 }));
+        assert!(!nearby(place, RECT::default()));
+    }
+
     #[test]
     fn a_program_learns_where_its_icon_was_clicked() {
         let ask = |what: u32, window: u32, uid: u32, guid: u128| {

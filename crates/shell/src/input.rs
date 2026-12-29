@@ -13,7 +13,7 @@ use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
 use smooth_core::{rect, Rect};
-use smooth_platform::{audio, clipboard, keys, taskbar, util, wins};
+use smooth_platform::{audio, clipboard, keys, taskbar, tray, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -64,6 +64,9 @@ impl App {
                 // Automatic checks only pretend to have a pointer, so Windows says it is not here.
                 if matches!(self.grab, Grab::None) && !self.run.hands_off {
                     if let Some(n) = self.index(h) {
+                        if self.hover.is_some_and(|(w, _, _)| w == h) {
+                            self.end_tray_hover();
+                        }
                         self.point(n, None);
                     }
                 }
@@ -113,6 +116,7 @@ impl App {
         match &self.grab {
             Grab::None => {
                 self.point(n, Some((x, y)));
+                self.tray_move((sx, sy));
                 self.point_clip();
             }
             Grab::Press { slot, place, x: px, y: py, take: Some(id), button: Button::Left, .. } => {
@@ -218,6 +222,45 @@ impl App {
             self.after(Tick::Windows, 200);
         } else {
             self.say(tr("This window stays where it is"), tr("It runs as administrator, so Windows does not let others move it."));
+        }
+    }
+
+    fn hovered_icon(&self) -> Option<(&tray::Icon, windows::Win32::Foundation::RECT)> {
+        let (win, slot, Some(place)) = self.hover? else { return None };
+        let screen = &self.screens[self.index(win)?];
+        let (spot, r) = screen.spot(slot, place)?;
+        let Act::Tray(i) = spot.act else { return None };
+        let icon = self.st.tray.get(i).filter(|t| t.available())?;
+        let x = |v: f32| screen.m.x + (v * screen.scale).round() as i32;
+        let y = |v: f32| screen.m.y + (v * screen.scale).round() as i32;
+        Some((icon, windows::Win32::Foundation::RECT { left: x(r.x), top: y(r.y), right: x(r.right()), bottom: y(r.bottom()) }))
+    }
+
+    /// Only real pointer moves are forwarded. A repaint from a blinking icon isn't a new hover.
+    fn tray_move(&mut self, at: (i32, i32)) {
+        if self.run.hands_off {
+            return;
+        }
+        if let Some(h) = &self.tray_hover {
+            if self.hovered_icon().is_some_and(|(i, _)| h.matches(i)) {
+                if let Some(h) = &mut self.tray_hover {
+                    h.moved(at);
+                }
+                return;
+            }
+            self.end_tray_hover();
+        }
+        let Some((icon, place)) = self.hovered_icon() else { return };
+        self.tray_hover = tray::Hover::enter(icon, at, place);
+        if self.tray_hover.is_some() {
+            self.after(Tick::TrayPopup, 250);
+        }
+    }
+
+    pub fn end_tray_hover(&mut self) {
+        if self.tray_hover.take().is_some() {
+            self.cancel(Tick::TrayPopup);
+            self.cancel(Tick::TrayCheck);
         }
     }
 
@@ -333,6 +376,12 @@ impl App {
         if matches!(s.act, Act::Open(What::Shot)) && self.shown.panel.is_none() {
             return self.open_soft(What::Shot, mon, r);
         }
+        if matches!(s.act, Act::Tray(_)) && self.tray_hover.is_some() {
+            if self.tray_hover.as_ref().is_some_and(tray::Hover::popup_visible) {
+                return;
+            }
+            self.after(Tick::TrayCheck, 500);
+        }
         if let Some(t) = s.tip.filter(|t| !t.is_empty()) {
             if self.soft {
                 self.close(false);
@@ -351,6 +400,7 @@ impl App {
         }
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         self.point(n, Some((x, y)));
+        self.end_tray_hover();
         self.hide_tip();
         self.show_focus(None);
         let hit = self.screens[n].hit(&self.st, x, y);
@@ -1029,6 +1079,9 @@ impl App {
                     self.point(n, Some((x, y)));
                 }
             }
+        }
+        if self.tray_hover.as_ref().is_some_and(|h| !self.hovered_icon().is_some_and(|(i, _)| h.matches(i))) {
+            self.end_tray_hover();
         }
         if self.st.field.is_some() {
             if let Some((n, slot)) = self.front() {
