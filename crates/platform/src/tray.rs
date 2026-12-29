@@ -22,6 +22,8 @@ pub struct Icon {
     guid: u128,
     /// Window handles, list positions and tooltips can all change during a session.
     pub pin_key: String,
+    /// Cached when the owner registers its icon, even if it has no taskbar window.
+    pub exe: Option<std::sync::Arc<str>>,
     pub tip: String,
     pub image: Option<std::sync::Arc<Pixels>>,
     pub hidden: bool,
@@ -48,14 +50,21 @@ impl Icon {
     }
 }
 
-fn pin_key(r: &Request, by_guid: bool) -> String {
+fn owner_path(window: isize) -> Option<std::sync::Arc<str>> {
+    if window == 0 {
+        return None;
+    }
+    crate::util::process_path(crate::wins::pid(hwnd(window))).map(Into::into)
+}
+
+fn pin_key(r: &Request, by_guid: bool, exe: Option<&str>) -> String {
     if by_guid {
         return format!("guid:{:032x}", r.guid);
     }
-    let h = hwnd(r.hwnd);
-    if let Some(path) = crate::util::process_path(crate::wins::pid(h)) {
-        return format!("app:{}:{}", crate::util::file_stem(&path).to_lowercase(), r.uid);
+    if let Some(path) = exe {
+        return format!("app:{}:{}", crate::util::file_stem(path).to_lowercase(), r.uid);
     }
+    let h = hwnd(r.hwnd);
     // A higher-integrity process may not allow a query for its executable.
     let mut name = [0u16; 256];
     let len = unsafe { GetClassNameW(h, &mut name) };
@@ -166,7 +175,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
                 return None;
             }
             let i = at.unwrap_or_else(|| {
-                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: pin_key(r, by_guid), ..Default::default() });
+                let exe = owner_path(r.hwnd);
+                let pin_key = pin_key(r, by_guid, exe.as_deref());
+                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key, exe, ..Default::default() });
                 list.len() - 1
             });
             let before = list[i].clone();
@@ -174,6 +185,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             // A program that names its icon by GUID may leave its window out of later requests.
             // Keep the one we know, or the icon is taken for dead and removed.
             if r.hwnd != 0 {
+                if r.hwnd != o.hwnd || (at.is_some() && r.what == ADD) {
+                    o.exe = owner_path(r.hwnd);
+                }
                 (o.hwnd, o.uid) = (r.hwnd, r.uid);
             }
             if r.flags & NIF_MESSAGE.0 != 0 {
@@ -607,6 +621,37 @@ mod tests {
         }
         b
     }
+    #[test]
+    #[ignore = "requires WXWORK_HWND and CLOUD_HWND to identify the running clients"]
+    fn live_icon_owners_without_tips() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let apps = crate::apps::installed();
+        let mut icons = vec![];
+        for (var, stem, guid) in [("WXWORK_HWND", "wxwork", 1), ("CLOUD_HWND", "cloudmusic", 0)] {
+            let mut req = parse(&wire(ADD, 7, NIF_GUID.0, "")).unwrap();
+            req.hwnd = std::env::var(var).unwrap().parse().unwrap();
+            req.guid = guid;
+            assert_eq!(apply(&mut icons, &req, |_| None, drop), Some(true));
+            let icon = icons.last().unwrap();
+            assert!(icon.tip.is_empty());
+            let exe = icon.exe.clone().unwrap();
+            assert!(crate::util::file_stem(&exe).eq_ignore_ascii_case(stem));
+            let app = apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe) || a.id.eq_ignore_ascii_case(&exe)).unwrap();
+            assert!(!app.name.trim().is_empty());
+            eprintln!("{stem} => {}", app.name);
+            if guid != 0 {
+                req.hwnd = 0;
+            }
+            req.what = MODIFY;
+            req.flags |= NIF_TIP.0;
+            req.tip = "Online".into();
+            assert_eq!(apply(&mut icons, &req, |_| None, drop), Some(true));
+            assert!(std::sync::Arc::ptr_eq(&exe, icons.last().unwrap().exe.as_ref().unwrap()));
+        }
+    }
+
     #[test]
     fn life_of_an_icon() {
         let mut l = vec![];

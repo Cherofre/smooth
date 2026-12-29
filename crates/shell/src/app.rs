@@ -1129,6 +1129,8 @@ impl App {
                     self.dirty |= topic::ICONS;
                 }
                 st.apps = v;
+                st.update_tray_names();
+                self.dirty |= topic::TRAY;
                 self.mend_pins();
                 self.windows();
                 self.refresh_search();
@@ -1165,6 +1167,11 @@ impl App {
                 self.windows();
             }
             Msg::Name(exe, name) => {
+                if st.tray.iter().any(|i| i.exe.as_deref() == Some(exe.as_str())) {
+                    self.dirty |= topic::TRAY;
+                }
+                // A file lookup may finish after the localized Start menu name arrived.
+                let name = st.installed_name(&exe).map(str::to_owned).unwrap_or(name);
                 st.names.insert(exe, name);
                 self.dirty |= topic::APPS | topic::STATS;
             }
@@ -1508,7 +1515,7 @@ impl App {
         for id in owner.values() {
             if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
                 st.names.insert(id.clone(), util::file_stem(id));
-                jobs::describe(&self.link, id.clone());
+                self.to.loader.describe(id.clone());
             }
         }
         for t in smooth_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.contains(":\\") && st.icons.borrow().contains_key(&t.id)) {
@@ -2075,6 +2082,12 @@ impl App {
                 if self.st.cfg.home.notifications || self.st.cfg.alerts.in_pill {
                     if let Some(path) = self.wecom.tray(&self.st.tray, &v, Instant::now()) {
                         self.wecom_alert(path);
+                    }
+                }
+                for icon in v.iter().filter(|i| i.available() && i.tip.trim().is_empty()) {
+                    let Some(exe) = icon.exe.as_deref() else { continue };
+                    if self.st.remember_tray_name(exe) {
+                        self.to.loader.describe(exe.to_owned());
                     }
                 }
                 let mut icons = self.st.icons.borrow_mut();

@@ -103,24 +103,40 @@ impl Link {
     }
 }
 
-/// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.
-pub struct Loader(Sender<(String, Option<isize>)>);
+enum Load {
+    Picture(String, Option<isize>),
+    Name(String),
+}
+
+/// Use the same bounded set of workers for pictures and executable descriptions.
+pub struct Loader(Sender<Load>);
 impl Loader {
     pub fn new(link: &Link) -> Loader {
-        let (tx, rx) = channel::<(String, Option<isize>)>();
+        let (tx, rx) = channel::<Load>();
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..4 {
             let (rx, link) = (rx.clone(), link.clone());
             thread("pictures", move || loop {
-                let Ok((key, window)) = rx.lock().unwrap().recv() else { return };
-                let p = crate::icons::load(&key, window);
-                link.send(Msg::Icon(key, p));
+                let Ok(job) = rx.lock().unwrap().recv() else { return };
+                match job {
+                    Load::Picture(key, window) => {
+                        let p = crate::icons::load(&key, window);
+                        link.send(Msg::Icon(key, p));
+                    }
+                    Load::Name(exe) => {
+                        let name = os::wins::describe(&exe);
+                        link.send(Msg::Name(exe, name));
+                    }
+                }
             });
         }
         Loader(tx)
     }
     pub fn load(&self, key: String, window: Option<isize>) {
-        let _ = self.0.send((key, window));
+        let _ = self.0.send(Load::Picture(key, window));
+    }
+    pub fn describe(&self, exe: String) {
+        let _ = self.0.send(Load::Name(exe));
     }
 }
 
@@ -301,13 +317,6 @@ pub fn uninstall(link: &Link, a: os::apps::App) {
             Err(e) => Err(e),
         };
         link.send(Msg::Uninstalled(a.id, a.name, done));
-    });
-}
-pub fn describe(link: &Link, exe: String) {
-    let link = link.clone();
-    thread("name", move || {
-        let name = os::wins::describe(&exe);
-        link.send(Msg::Name(exe, name));
     });
 }
 pub fn recent(link: &Link) {

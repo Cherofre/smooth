@@ -761,6 +761,31 @@ impl State {
         let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
         app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
     }
+    pub fn installed_name(&self, exe: &str) -> Option<&str> {
+        self.apps.iter().find(|a| (a.target.eq_ignore_ascii_case(exe) || a.id.eq_ignore_ascii_case(exe)) && !a.name.trim().is_empty()).map(|a| a.name.trim())
+    }
+
+    /// Return true only once for each path that needs a background file lookup.
+    pub fn remember_tray_name(&mut self, exe: &str) -> bool {
+        if exe.is_empty() || self.names.contains_key(exe) {
+            return false;
+        }
+        let name = self.installed_name(exe);
+        let describe = name.is_none();
+        self.names.insert(exe.to_string(), name.map(str::to_owned).unwrap_or_else(|| os::util::file_stem(exe)));
+        describe
+    }
+
+    // The initial list of installed applications often arrives after the icons.
+    pub fn update_tray_names(&mut self) {
+        for i in &self.tray {
+            let Some(exe) = i.exe.as_deref() else { continue };
+            if let Some(name) = self.installed_name(exe).map(str::to_owned) {
+                self.names.insert(exe.to_owned(), name);
+            }
+        }
+    }
+
     pub fn app_name(&self, id: &str) -> String {
         if let Some(a) = self.app(id) {
             return a.name.clone();
