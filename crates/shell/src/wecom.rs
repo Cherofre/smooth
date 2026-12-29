@@ -1,0 +1,119 @@
+//! WXWork may use its own popup. Only use attention signals Windows already
+//! sends to the shell. No access to chat windows, tooltip text or message data.
+use smooth_platform::{image::Pixels, notify::Note, tray, util};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const ID: u32 = u32::MAX;
+const NAME: &str = "企业微信";
+
+pub fn client(path: &str) -> bool {
+    path.rsplit(['\\', '/']).next().is_some_and(|s| s.eq_ignore_ascii_case("wxwork.exe"))
+}
+
+pub fn local(n: &Note) -> bool {
+    n.id == ID && n.app == NAME
+}
+
+pub fn native(n: &Note) -> bool {
+    client(&n.aumid) || [NAME, "WeCom", "WeChat Work", "WXWork"].iter().any(|s| n.app.eq_ignore_ascii_case(s) || n.aumid.eq_ignore_ascii_case(s))
+}
+
+pub fn note(aumid: String) -> Note {
+    Note { id: ID, app: NAME.into(), aumid, title: NAME.into(), body: "有新提醒，点击查看".into(), at: util::now(), face: None, link: None }
+}
+
+#[derive(Default)]
+pub struct Signals {
+    frame: Option<(isize, u32, Instant, Arc<Pixels>)>,
+    last: Option<Instant>,
+}
+
+impl Signals {
+    // Repeated flashes extend the same burst, even after dismissing the hint.
+    pub fn signal(&mut self, now: Instant) -> bool {
+        self.last.replace(now).is_none_or(|t| now.duration_since(t) >= Duration::from_secs(8))
+    }
+
+    pub fn tray(&mut self, old: &[tray::Icon], icons: &[tray::Icon], now: Instant) -> Option<String> {
+        for i in icons.iter().filter(|i| i.available() && (!i.pin_key.starts_with("app:") || i.pin_key.starts_with("app:wxwork:"))) {
+            let Some(before) = old.iter().find(|o| o.hwnd == i.hwnd && o.uid == i.uid && o.pin_key == i.pin_key && o.available()) else { continue };
+            let (Some(a), Some(b)) = (&before.image, &i.image) else { continue };
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            let Some(path) = util::process_path(tray::owner_pid(i)).filter(|s| client(s)) else { continue };
+            if self.changed(i.hwnd, i.uid, now, a, b) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    // Require A -> B -> A on the same icon, or a newly added red badge.
+    fn changed(&mut self, hwnd: isize, uid: u32, now: Instant, a: &Arc<Pixels>, b: &Pixels) -> bool {
+        let blink = self.frame.replace((hwnd, uid, now, a.clone())).is_some_and(|(h, u, t, p)| (hwnd, uid) == (h, u) && now.duration_since(t) < Duration::from_secs(2) && p.as_ref() == b);
+        blink || (red_badge(b) && !red_badge(a))
+    }
+}
+
+fn red_badge(p: &Pixels) -> bool {
+    p.bgra.chunks_exact(4).filter(|v| v[3] > 180 && v[2] > 180 && v[1] < 110 && v[0] < 110).take(4).count() == 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pixels(color: [u8; 4]) -> Arc<Pixels> {
+        Arc::new(Pixels { w: 4, h: 4, bgra: color.repeat(16) })
+    }
+    #[test]
+    fn only_wecom() {
+        assert!(client(r"C:\Program Files\WXWork\WXWork.exe"));
+        assert!(!client("fakeWXWork.exe"));
+        assert!(!client("WeChat.exe"));
+        let mut n = note("wxwork.exe".into());
+        assert!(local(&n));
+        n.id = 77;
+        assert!(!local(&n) && native(&n));
+    }
+    #[test]
+    fn blink_and_badge() {
+        let mut s = Signals::default();
+        let (a, b, c) = (pixels([220, 100, 50, 255]), pixels([0; 4]), pixels([60, 70, 255, 255]));
+        let now = Instant::now();
+        assert!(!s.changed(1, 1, now, &a, &b));
+        assert!(!s.changed(1, 2, now, &b, &a));
+        assert!(!s.changed(1, 2, now + Duration::from_secs(5), &a, &b));
+        assert!(s.changed(1, 2, now + Duration::from_millis(5500), &b, &a));
+        assert!(s.changed(2, 1, now + Duration::from_secs(6), &a, &c));
+    }
+    #[test]
+    #[ignore = "requires a running WeCom window handle in WXWORK_HWND"]
+    fn live_wecom_owner_with_simulated_blink() {
+        let mut s = Signals::default();
+        let now = Instant::now();
+        let mut a = tray::Icon::default();
+        a.hwnd = std::env::var("WXWORK_HWND").unwrap().parse().unwrap();
+        a.pin_key = "app:wxwork:0".into();
+        a.image = Some(pixels([255, 110, 30, 255]));
+        let mut b = a.clone();
+        b.image = Some(pixels([0; 4]));
+        let (a, b) = (&[a][..], &[b][..]);
+        assert!(s.tray(&[], a, now).is_none());
+        assert!(s.tray(a, a, now).is_none());
+        assert!(s.tray(a, b, now).is_none());
+        assert!(s.tray(b, a, now + Duration::from_millis(600)).is_some_and(|p| client(&p)));
+    }
+
+    #[test]
+    fn one_alert_per_burst() {
+        let mut s = Signals::default();
+        let now = Instant::now();
+        assert!(s.signal(now));
+        for i in 1..30 {
+            assert!(!s.signal(now + Duration::from_secs(i)));
+        }
+        assert!(s.signal(now + Duration::from_secs(40)));
+    }
+}

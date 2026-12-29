@@ -492,7 +492,10 @@ impl App {
     }
     fn dismiss(&mut self, id: u32) {
         if id != 0 {
-            self.to.notes(notify::Cmd::Remove(id));
+            // The local tray hint has no Windows notification to remove.
+            if id != crate::wecom::ID {
+                self.to.notes(notify::Cmd::Remove(id));
+            }
             self.st.notes.retain(|n| n.id != id);
         }
         if self.st.toast.as_ref().is_some_and(|t| t.note.id == id) {

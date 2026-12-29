@@ -165,6 +165,7 @@ pub struct App {
     pub screens: Vec<Overlay>,
     pub shown: Shown,
     pub dirty: u32,
+    wecom: crate::wecom::Signals,
     timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
     lister: wins::Lister,
@@ -288,6 +289,7 @@ impl App {
             screens: vec![],
             shown: Shown::default(),
             dirty: topic::ALL,
+            wecom: Default::default(),
             timers: vec![],
             unsaved: Unsaved::default(),
             lister: wins::Lister::default(),
@@ -838,6 +840,15 @@ impl App {
             return;
         }
         if code == FLASH {
+            if h != self.st.active && (self.st.cfg.home.notifications || self.st.cfg.alerts.in_pill) {
+                let path = match self.st.wins.iter().find(|w| w.hwnd == h) {
+                    Some(w) => crate::wecom::client(&w.exe).then(|| w.exe.clone()),
+                    None => util::process_path(wins::pid(util::hwnd(h))).filter(|p| crate::wecom::client(p)),
+                };
+                if let Some(path) = path {
+                    self.wecom_alert(path);
+                }
+            }
             if h != self.st.active && self.st.attention.insert(h) {
                 self.dirty |= topic::APPS;
                 if let Some(id) = self.st.owner.get(&h).cloned() {
@@ -921,6 +932,10 @@ impl App {
             self.screen_time();
             self.st.active = h;
             self.st.attention.remove(&h);
+            if self.st.wins.iter().any(|w| w.hwnd == h && crate::wecom::client(&w.exe)) {
+                self.wecom = Default::default();
+                self.clear_wecom();
+            }
             self.dirty |= topic::APPS;
         }
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
@@ -1878,8 +1893,14 @@ impl App {
         }
         match e {
             notify::Event::Denied => self.st.notes_denied = true,
-            notify::Event::All(v, new) => {
+            notify::Event::All(mut v, new) => {
                 self.st.notes_denied = false;
+                if v.iter().any(|n| new.contains(&n.id) && crate::wecom::native(n)) {
+                    self.wecom.signal(Instant::now());
+                    self.clear_wecom();
+                } else if let Some(n) = self.st.notes.iter().find(|n| crate::wecom::local(n)) {
+                    v.insert(0, n.clone());
+                }
                 self.st.notes = v;
                 // Pictures of people go when their messages do.
                 let notes = &self.st.notes;
@@ -1994,9 +2015,39 @@ impl App {
         }
     }
 
+    fn clear_wecom(&mut self) {
+        self.st.notes.retain(|n| !crate::wecom::local(n));
+        if self.st.toast.as_ref().is_some_and(|t| crate::wecom::local(&t.note)) {
+            self.st.toast = None;
+        }
+        self.dirty |= topic::NOTES;
+    }
+
+    fn wecom_alert(&mut self, exe: String) {
+        if !self.wecom.signal(Instant::now()) || self.st.wins.iter().any(|w| w.hwnd == self.st.active && !w.minimized && crate::wecom::client(&w.exe)) {
+            return;
+        }
+        let id = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe)).map_or_else(|| exe.clone(), |a| a.id.clone());
+        if self.st.cfg.alerts.muted.iter().any(|m| m.eq_ignore_ascii_case(&id) || m.eq_ignore_ascii_case(&exe) || crate::wecom::client(m)) {
+            return;
+        }
+        let n = crate::wecom::note(id);
+        if self.st.cfg.home.notifications {
+            self.st.notes.retain(|n| !crate::wecom::local(n));
+            self.st.notes.insert(0, n.clone());
+            self.dirty |= topic::NOTES;
+        }
+        self.toast(n);
+    }
+
     fn tray(&mut self, e: tray::Event) {
         match e {
             tray::Event::Icons(v) => {
+                if self.st.cfg.home.notifications || self.st.cfg.alerts.in_pill {
+                    if let Some(path) = self.wecom.tray(&self.st.tray, &v, Instant::now()) {
+                        self.wecom_alert(path);
+                    }
+                }
                 let mut icons = self.st.icons.borrow_mut();
                 icons.retain(|k, _| !k.starts_with("tray:"));
                 for (i, t) in v.iter().enumerate() {
@@ -2009,6 +2060,10 @@ impl App {
             }
             tray::Event::Balloon { hwnd, title, body } => {
                 let exe = self.st.tray.iter().find(|i| i.hwnd == hwnd).and_then(|i| util::process_path(tray::owner_pid(i))).unwrap_or_default();
+                if crate::wecom::client(&exe) {
+                    self.wecom.signal(Instant::now());
+                    self.clear_wecom();
+                }
                 let id = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe)).map_or(exe, |a| a.id.clone());
                 if !self.st.cfg.alerts.muted.contains(&id) {
                     let app = self.st.app_name(&id);

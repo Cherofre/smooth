@@ -20,6 +20,7 @@ mod ui;
 mod uia;
 mod update;
 mod views;
+mod wecom;
 mod win;
 
 use smooth_platform::{taskbar, util};
