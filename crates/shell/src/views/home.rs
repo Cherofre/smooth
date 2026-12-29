@@ -145,7 +145,7 @@ fn media(ui: &mut Ui, r: Rect) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = &st.track else { return };
     let tint = music_color(st);
-    let open = player_target(st, &t.app);
+    let open = if t.sources == 0 { Some(Act::App(t.app.clone())) } else { player_target(st, &t.app) };
     ui.p.fill_gradient(r, 18.0, &[(0.0, tint.alpha(0.26)), (1.0, tint.alpha(0.07))], true);
     let mut a = r.inset(12.0, 12.0);
     let cover = a.cut_left(92.0);
@@ -174,6 +174,10 @@ fn media(ui: &mut Ui, r: Rect) {
         let hit = rect(top.x - 4.0, top.y, (tw + 8.0).min(top.w + 4.0), top.h);
         let s = ui.spot(hit, tr("Open"), 8.0, act);
         s.detail = t.title.clone();
+    }
+    if t.sources == 0 {
+        ui.text("网易云音乐", a.cut_bottom(26.0), 12.5, 400, c.dim);
+        return;
     }
     let mut keys = a.cut_bottom(32.0);
     let now = t.now();

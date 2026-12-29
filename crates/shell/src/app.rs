@@ -920,6 +920,9 @@ impl App {
             Msg::Key(k) => self.key(k),
             Msg::Players(players) => {
                 st.players = players;
+                if st.refresh_caption() {
+                    self.dirty |= topic::MEDIA;
+                }
                 self.dirty |= topic::PLAYERS;
             }
             Msg::Track(t) => {
@@ -934,6 +937,7 @@ impl App {
                     None => st.cover = None,
                 }
                 st.track = t;
+                st.refresh_caption();
                 self.dirty |= topic::MEDIA;
             }
             Msg::Levels(v) => {
@@ -1431,6 +1435,9 @@ impl App {
         }
         st.attention.retain(|h| owner.contains_key(h));
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if st.refresh_caption() {
+            self.dirty |= topic::MEDIA;
+        }
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
@@ -2159,6 +2166,9 @@ impl App {
         }
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);
+        }
+        if was.home.media != now.home.media && self.st.refresh_caption() {
+            self.dirty |= topic::MEDIA;
         }
         if was.ai != now.ai {
             self.after(Tick::Limits, 0);

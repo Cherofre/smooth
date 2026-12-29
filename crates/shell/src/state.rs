@@ -436,7 +436,85 @@ pub struct State {
     pub autostart: bool,
 }
 
+// Some CloudMusic builds publish only their taskbar caption. Never turn an
+// inferred title into a player, playback state, position or a media-key target.
+fn cloud_caption<'a>(exe: &str, caption: &'a str) -> Option<(&'a str, &'a str)> {
+    if !exe.rsplit(['\\', '/']).next()?.eq_ignore_ascii_case("cloudmusic.exe") {
+        return None;
+    }
+    let (title, artist) = caption.rsplit_once(" - ")?;
+    let (title, artist) = (title.trim(), artist.trim());
+    if title.is_empty() || artist.is_empty() || matches!(artist, "网易云音乐" | "NetEase Cloud Music") {
+        return None;
+    }
+    Some((title, artist))
+}
+
+#[test]
+#[ignore = "requires the desktop CloudMusic client with a song title"]
+fn live_cloud_title() {
+    let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "zh-cn", accent: None };
+    let mut st = State::new(Default::default(), look);
+    st.cfg.home.media = true;
+    st.wins = os::wins::Lister::default().list();
+    assert!(st.refresh_caption());
+    assert_eq!(st.pill(), Pill::Media);
+    assert!(!st.refresh_caption());
+    let track = st.track.as_mut().unwrap();
+    assert_eq!(track.sources, 0);
+    assert!(!track.playing && !track.can_seek);
+    track.sources = 1;
+    st.wins.clear();
+    assert!(!st.refresh_caption());
+    st.track.as_mut().unwrap().sources = 0;
+    assert!(st.refresh_caption());
+    assert!(st.track.is_none());
+}
+
+#[test]
+fn cloud_caption_requires_the_right_exe_and_a_song() {
+    assert_eq!(cloud_caption(r"D:\CloudMusic\CloudMusic.EXE", "歌曲 - Live - 歌手"), Some(("歌曲 - Live", "歌手")));
+    assert_eq!(cloud_caption("browser.exe", "歌曲 - 歌手"), None);
+    assert_eq!(cloud_caption("cloudmusic.exe", "网易云音乐"), None);
+    assert_eq!(cloud_caption("cloudmusic.exe", " - 歌手"), None);
+    assert_eq!(cloud_caption("cloudmusic.exe", "首页 - 网易云音乐"), None);
+}
+
 impl State {
+    // sources == 0 is reserved for display-only metadata. A native session wins.
+    pub fn refresh_caption(&mut self) -> bool {
+        if self.track.as_ref().is_some_and(|t| t.sources > 0) {
+            return false;
+        }
+        let found = if self.cfg.home.media && self.players.is_empty() {
+            self.wins.iter().find_map(|w| {
+                let (title, artist) = cloud_caption(&w.exe, &w.title)?;
+                Some((self.owner.get(&w.hwnd).unwrap_or(&w.exe), title, artist))
+            })
+        } else {
+            None
+        };
+        let Some((id, title, artist)) = found else { return self.track.take().is_some() };
+        if self.track.as_ref().is_some_and(|t| t.app == *id && t.title == title && t.artist == artist) {
+            return false;
+        }
+        self.track = Some(os::media::Track {
+            app: id.clone(),
+            title: title.into(),
+            artist: artist.into(),
+            cover: None,
+            playing: false,
+            position: 0.0,
+            duration: 0.0,
+            at: Instant::now(),
+            can_next: false,
+            can_prev: false,
+            can_seek: false,
+            sources: 0,
+        });
+        true
+    }
+
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
