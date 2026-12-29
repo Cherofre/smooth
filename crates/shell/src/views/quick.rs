@@ -42,7 +42,15 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     let s = ui.spot(q, &tip, 11.0, Act::Tray(i));
     s.alt = Act::TrayMenu(i);
     s.tip = Some(tip);
-    ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
+    let icon = &ui.st.tray[i];
+    let dim = icon.dim || (ui.st.tray_dim && ui.st.tray_alerts.get(&icon.pin_key).is_some_and(|end| *end > std::time::Instant::now()));
+    let key = format!("tray:{i}");
+    let image = q.center(16.0, 16.0);
+    if let Some(b) = ui.st.icon(&key) {
+        ui.p.image_fit(&b, image, if dim { 0.23 } else { 1.0 });
+    } else {
+        ui.picture(&IconRef::File(key), image);
+    }
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     st.screens.iter().find(|s| s.monitor == ctx.monitor)

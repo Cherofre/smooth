@@ -260,6 +260,7 @@ impl App {
     pub fn end_tray_hover(&mut self) {
         if self.tray_hover.take().is_some() {
             self.cancel(Tick::TrayPopup);
+            self.cancel(Tick::TrayAlign);
             self.cancel(Tick::TrayCheck);
         }
     }

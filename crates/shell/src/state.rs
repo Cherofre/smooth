@@ -449,6 +449,8 @@ pub struct State {
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
+    pub tray_alerts: HashMap<String, Instant>,
+    pub tray_dim: bool,
 
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
@@ -687,6 +689,8 @@ impl State {
             shot: None,
             volume_until: None,
             tray: vec![],
+            tray_alerts: HashMap::new(),
+            tray_dim: false,
             weather: None,
             towns: vec![],
             events: vec![],

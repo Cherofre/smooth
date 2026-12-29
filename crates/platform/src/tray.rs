@@ -27,6 +27,8 @@ pub struct Icon {
     pub tip: String,
     pub image: Option<std::sync::Arc<Pixels>>,
     pub hidden: bool,
+    /// A blank animation frame. Keep the last graphic and the clickable slot.
+    pub dim: bool,
     callback: u32,
     version: u32,
 }
@@ -197,8 +199,11 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
                 o.tip = r.tip.clone();
             }
             if r.flags & NIF_ICON.0 != 0 {
-                if let Some(p) = image(r.hicon) {
-                    if o.image.as_deref() != Some(&p) {
+                if r.hicon == 0 {
+                    o.dim = o.image.is_some();
+                } else if let Some(p) = image(r.hicon) {
+                    o.dim = o.image.is_some() && p.bgra.chunks_exact(4).all(|v| v[3] == 0);
+                    if !o.dim && o.image.as_deref() != Some(&p) {
                         o.image = Some(p.into());
                     }
                 }
@@ -579,6 +584,7 @@ pub struct Hover {
     place: RECT,
     at: (i32, i32),
     opened: bool,
+    preview: Option<isize>,
 }
 
 impl Hover {
@@ -592,7 +598,7 @@ impl Hover {
         }
         remember(i, place);
         notify(i, WM_MOUSEMOVE, at.0, at.1);
-        Some(Self { icon: i.clone(), pid, place, at, opened: false })
+        Some(Self { icon: i.clone(), pid, place, at, opened: false, preview: None })
     }
 
     pub fn matches(&self, i: &Icon) -> bool {
@@ -612,6 +618,47 @@ impl Hover {
             self.opened = true;
             notify(&self.icon, NIN_POPUPOPEN, self.at.0, self.at.1);
         }
+    }
+
+    /// The client places this popup at Explorer's taskbar edge even inside
+    /// the expanded tray. Only move its own unread popup during a matching hover.
+    pub fn align_wecom(&mut self, window: isize) -> bool {
+        use windows::Win32::Graphics::Gdi::*;
+        let h = hwnd(window);
+        if !self.icon.exe.as_deref().is_some_and(|p| p.rsplit(['\\', '/']).next().is_some_and(|s| s.eq_ignore_ascii_case("WXWork.exe")))
+            || crate::wins::pid(h) != self.pid
+            || crate::wins::class(h) != "WeWorkNewTipsWindow"
+            || owner_pid(&self.icon) != self.pid
+        {
+            return false;
+        }
+        unsafe {
+            let mut popup = RECT::default();
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !IsWindowVisible(h).as_bool() || GetWindowRect(h, &mut popup).is_err() || !GetMonitorInfoW(MonitorFromRect(&self.place, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+                return false;
+            }
+            let Some((x, y)) = preview_position(self.place, popup, info.rcWork) else { return false };
+            self.preview = Some(window);
+            if (popup.left, popup.top) == (x, y) {
+                return true;
+            }
+            SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok()
+        }
+    }
+
+    pub fn check_position(&mut self) {
+        if let Some(h) = self.preview {
+            self.align_wecom(h);
+        }
+    }
+
+    fn entering_preview(&self) -> bool {
+        let Some(window) = self.preview else { return false };
+        let h = hwnd(window);
+        let mut r = RECT::default();
+        let (x, y) = crate::util::cursor();
+        unsafe { crate::wins::pid(h) == self.pid && IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y) }
     }
 
     /// Check only on tooltip delivery. A nearby popup from the same program
@@ -649,6 +696,26 @@ impl Hover {
     }
 }
 
+fn preview_position(icon: RECT, popup: RECT, work: RECT) -> Option<(i32, i32)> {
+    let (w, h) = (popup.right - popup.left, popup.bottom - popup.top);
+    if w <= 0 || h <= 0 || w > work.right - work.left || h > work.bottom - work.top {
+        return None;
+    }
+    let x = (icon.left + (icon.right - icon.left - w) / 2).clamp(work.left, work.right - w);
+    let above = icon.top - h;
+    let below = icon.bottom;
+    let y = if above >= work.top {
+        above
+    } else if below + h <= work.bottom {
+        below
+    } else if icon.top - work.top >= work.bottom - icon.bottom {
+        work.top
+    } else {
+        work.bottom - h
+    };
+    Some((x, y.clamp(work.top, work.bottom - h)))
+}
+
 fn nearby(i: RECT, r: RECT) -> bool {
     let margin = (i.bottom - i.top).max(24) * 2;
     r.right > r.left && r.bottom > r.top && r.left < i.right + margin && r.right > i.left - margin && r.top < i.bottom + margin && r.bottom > i.top - margin
@@ -656,7 +723,9 @@ fn nearby(i: RECT, r: RECT) -> bool {
 
 impl Drop for Hover {
     fn drop(&mut self) {
-        if owner_pid(&self.icon) != self.pid {
+        // Hand the pointer directly to the native conversation list.
+        // A synthetic leave here could dismiss it before the user can click.
+        if owner_pid(&self.icon) != self.pid || self.entering_preview() {
             return;
         }
         if self.opened {
@@ -891,6 +960,48 @@ mod tests {
             DestroyWindow(h).unwrap();
             UnregisterClassW(name, Some(hi.into())).unwrap();
         }
+    }
+
+    #[test]
+    fn unread_popup_is_flush_with_hover_target() {
+        let work = RECT { left: 1920, top: -126, right: 4480, bottom: 1314 };
+        let popup = RECT { left: 3386, top: 1156, right: 3606, bottom: 1265 };
+        let icon = RECT { left: 3497, top: 1052, right: 3535, bottom: 1090 };
+        assert_eq!(preview_position(icon, popup, work), Some((3406, 943)));
+        let corner = RECT { left: 1922, top: -120, right: 1960, bottom: -82 };
+        assert_eq!(preview_position(corner, popup, work), Some((1920, -82)));
+        let left = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let scaled = RECT { left: -78, top: 830, right: -2, bottom: 906 };
+        assert_eq!(preview_position(scaled, popup, left), Some((-220, 721)));
+        assert_eq!(preview_position(icon, RECT::default(), work), None);
+    }
+
+    #[test]
+    fn empty_icon_frames_blink_without_moving_other_icons() {
+        let mut list = vec![];
+        let mut req = parse(&wire(ADD, 7, NIF_ICON.0, "")).unwrap();
+        let image = |handle| match handle {
+            1 => Some(Pixels { w: 1, h: 1, bgra: vec![50, 70, 90, 255] }),
+            2 => Some(Pixels { w: 1, h: 1, bgra: vec![0; 4] }),
+            _ => None,
+        };
+        req.hicon = 1;
+        assert_eq!(apply(&mut list, &req, image, drop), Some(true));
+        let original = list[0].clone();
+        req.what = MODIFY;
+        for blank in [0, 2] {
+            req.hicon = blank;
+            assert_eq!(apply(&mut list, &req, image, drop), Some(true));
+            assert!(list[0].available() && list[0].dim);
+            assert_eq!(original.image, list[0].image);
+            assert_eq!(apply(&mut list, &req, image, drop), Some(false));
+            req.hicon = 1;
+            assert_eq!(apply(&mut list, &req, image, drop), Some(true));
+            assert_eq!(list.as_slice(), std::slice::from_ref(&original));
+        }
+        req.hicon = 3;
+        assert_eq!(apply(&mut list, &req, image, drop), Some(false));
+        assert!(!list[0].dim);
     }
 
     #[test]

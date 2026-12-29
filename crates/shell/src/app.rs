@@ -47,6 +47,8 @@ pub enum Tick {
     Cover,
     Tip,
     TrayPopup,
+    TrayAlign,
+    TrayBlink,
     TrayCheck,
     WheelTip,
     Cloud,
@@ -501,6 +503,19 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
+        // Only animate visible tray icons. Expired signals are pruned on the next redraw.
+        let tray_open = self.tray_in_panel();
+        let pins = &self.st.cfg.bar.tray_pins;
+        let now = Instant::now();
+        self.st.tray_alerts.retain(|_, until| *until > now);
+        if self.st.tray_alerts.keys().any(|key| tray_open || (bar && pins.contains(key))) {
+            if !self.waiting(Tick::TrayBlink) {
+                self.after(Tick::TrayBlink, 420);
+            }
+        } else {
+            self.cancel(Tick::TrayBlink);
+            self.st.tray_dim = false;
+        }
         let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network);
         let stats = widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
         if stats && !self.waiting(Tick::Stats) {
@@ -651,6 +666,15 @@ impl App {
                 if let Some(h) = self.tray_hover.as_mut() {
                     h.open();
                 }
+            }
+            Tick::TrayAlign => {
+                if let Some(h) = self.tray_hover.as_mut() {
+                    h.check_position();
+                }
+            }
+            Tick::TrayBlink => {
+                self.st.tray_dim = !self.st.tray_dim;
+                self.dirty |= topic::TRAY;
             }
             Tick::TrayCheck => {
                 // A slower client may have opened its own preview after the tooltip appeared.
@@ -878,13 +902,13 @@ impl App {
             return;
         }
         if code == FLASH {
-            if h != self.st.active && (self.st.cfg.home.notifications || self.st.cfg.alerts.in_pill) {
-                let path = match self.st.wins.iter().find(|w| w.hwnd == h) {
-                    Some(w) => crate::wecom::client(&w.exe).then(|| w.exe.clone()),
-                    None => util::process_path(wins::pid(util::hwnd(h))).filter(|p| crate::wecom::client(p)),
-                };
+            if h != self.st.active {
+                let path = self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).or_else(|| util::process_path(wins::pid(util::hwnd(h))));
                 if let Some(path) = path {
-                    self.wecom_alert(path);
+                    self.flash_tray(&path);
+                    if crate::wecom::client(&path) && (self.st.cfg.home.notifications || self.st.cfg.alerts.in_pill) {
+                        self.wecom_alert(path);
+                    }
                 }
             }
             if h != self.st.active && self.st.attention.insert(h) {
@@ -971,6 +995,13 @@ impl App {
             self.screen_time();
             self.st.active = h;
             self.st.attention.remove(&h);
+            if let Some(w) = self.st.wins.iter().find(|w| w.hwnd == h) {
+                for i in self.st.tray.iter().filter(|i| i.exe.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&w.exe))) {
+                    if self.st.tray_alerts.remove(&i.pin_key).is_some() {
+                        self.dirty |= topic::TRAY;
+                    }
+                }
+            }
             if self.st.wins.iter().any(|w| w.hwnd == h && crate::wecom::client(&w.exe)) {
                 self.wecom = Default::default();
                 self.clear_wecom();
@@ -1099,6 +1130,18 @@ impl App {
                 self.bubble.0 = h;
                 if self.bubble.1.window(Instant::now()) {
                     self.instead_of_bubble();
+                }
+            }
+            Msg::Windows(wins::Change::WeComPreview(window)) => {
+                if self.tray_hover.as_mut().is_some_and(|h| h.align_wecom(window)) {
+                    self.cancel(Tick::Tip);
+                    self.shown.tip = None;
+                    self.dirty |= topic::VIEW;
+                    // Some clients finish positioning in the frame after SHOW.
+                    self.later(Tick::TrayAlign, 70);
+                    if let Some(exe) = self.st.tray.iter().filter_map(|i| i.exe.clone()).find(|p| crate::wecom::client(p)) {
+                        self.flash_tray(&exe);
+                    }
                 }
             }
             Msg::Windows(wins::Change::Taskbar) => {
@@ -2099,6 +2142,18 @@ impl App {
         self.toast(n);
     }
 
+    /// A taskbar attention request can arrive without an animated tray icon.
+    fn flash_tray(&mut self, exe: &str) {
+        if self.motion.reduced || !exe.rsplit(['\\', '/']).next().is_some_and(|s| ["WXWork.exe", "QQ.exe", "Weixin.exe", "WeChat.exe", "TIM.exe"].iter().any(|x| s.eq_ignore_ascii_case(x))) {
+            return;
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        for i in self.st.tray.iter().filter(|i| i.available() && i.exe.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(exe))) {
+            self.st.tray_alerts.insert(i.pin_key.clone(), until);
+            self.dirty |= topic::TRAY;
+        }
+    }
+
     fn tray(&mut self, e: tray::Event) {
         match e {
             tray::Event::Icons(v) => {
@@ -2107,6 +2162,10 @@ impl App {
                         self.wecom_alert(path);
                     }
                 }
+                // Stop the fallback as soon as the client provides its own blank frame.
+                for icon in v.iter().filter(|i| i.dim) {
+                    self.st.tray_alerts.remove(&icon.pin_key);
+                }
                 for icon in v.iter().filter(|i| i.available() && i.tip.trim().is_empty()) {
                     let Some(exe) = icon.exe.as_deref() else { continue };
                     if self.st.remember_tray_name(exe) {
@@ -2114,10 +2173,19 @@ impl App {
                     }
                 }
                 let mut icons = self.st.icons.borrow_mut();
-                icons.retain(|k, _| !k.starts_with("tray:"));
+                for i in v.len()..self.st.tray.len() {
+                    icons.remove(&format!("tray:{i}"));
+                }
                 for (i, t) in v.iter().enumerate() {
+                    // Reuse the bitmaps during a flash, including every neighbouring icon.
+                    let key = format!("tray:{i}");
+                    if let (Some(a), Some(b)) = (self.st.tray.get(i).and_then(|o| o.image.as_ref()), &t.image) {
+                        if std::sync::Arc::ptr_eq(a, b) && icons.contains_key(&key) {
+                            continue;
+                        }
+                    }
                     let b = t.image.as_ref().map(|p| Bitmap::new(p.w, p.h, p.bgra.clone()));
-                    icons.insert(format!("tray:{i}"), b);
+                    icons.insert(key, b);
                 }
                 drop(icons);
                 self.st.tray = v;

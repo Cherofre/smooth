@@ -39,11 +39,11 @@ impl Signals {
         for i in icons.iter().filter(|i| i.available() && (!i.pin_key.starts_with("app:") || i.pin_key.starts_with("app:wxwork:"))) {
             let Some(before) = old.iter().find(|o| o.hwnd == i.hwnd && o.uid == i.uid && o.pin_key == i.pin_key && o.available()) else { continue };
             let (Some(a), Some(b)) = (&before.image, &i.image) else { continue };
-            if Arc::ptr_eq(a, b) {
+            if Arc::ptr_eq(a, b) && i.dim == before.dim {
                 continue;
             }
-            let Some(path) = util::process_path(tray::owner_pid(i)).filter(|s| client(s)) else { continue };
-            if self.changed(i.hwnd, i.uid, now, a, b) {
+            let Some(path) = i.exe.as_deref().map(str::to_owned).or_else(|| util::process_path(tray::owner_pid(i))).filter(|s| client(s)) else { continue };
+            if i.dim != before.dim || self.changed(i.hwnd, i.uid, now, a, b) {
                 return Some(path);
             }
         }
@@ -104,6 +104,21 @@ mod tests {
         assert!(s.tray(a, a, now).is_none());
         assert!(s.tray(a, b, now).is_none());
         assert!(s.tray(b, a, now + Duration::from_millis(600)).is_some_and(|p| client(&p)));
+    }
+
+    #[test]
+    fn dim_frames_are_attention_signals_even_if_the_bitmap_is_cached() {
+        let mut a = tray::Icon::default();
+        a.exe = Some("WXWork.exe".into());
+        a.image = Some(pixels([90, 100, 230, 255]));
+        let mut b = a.clone();
+        b.dim = true;
+        let mut events = Signals::default();
+        let now = Instant::now();
+        assert!(events.tray(std::slice::from_ref(&a), std::slice::from_ref(&b), now).is_some());
+        assert!(events.signal(now));
+        assert!(events.tray(&[b], &[a], now).is_some());
+        assert!(!events.signal(now + Duration::from_millis(400)));
     }
 
     #[test]
