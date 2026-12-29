@@ -177,6 +177,7 @@ pub struct Overlay {
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
     hide_at: Option<Instant>,
+    deferred: u32,
 }
 
 impl Overlay {
@@ -238,6 +239,7 @@ impl Overlay {
             unseen: false,
             kept_off: false,
             hide_at: None,
+            deferred: 0,
         };
         win::visible(show, true);
         win::visible(input, true);
@@ -323,6 +325,30 @@ impl Overlay {
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let wheel = shown.wheel.filter(|(id, _)| *id == self.m.id && self.side == Side::Here).map(|(monitor, from)| Panel { monitor, from, what: What::WheelVolume });
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or(wheel).or_else(|| mine(&shown.tip)));
+        // After the last hide animation, coalesce data-only paints on this monitor.
+        // Keep masks, shell events, notifications and opening/closing panels live.
+        if self.side == Side::Gone
+            && self.hide_at.is_none()
+            && !self.bar.is_empty()
+            && (dirty & (views::topic::VIEW | views::topic::WALL)) == 0
+            && panel.is_none()
+            && menu.is_none()
+            && tip.is_none()
+            && shown.cargo.is_none()
+            && shown.held.is_none()
+            && self.pop.is_none()
+            && self.sheet.is_none()
+            && self.menu.is_none()
+            && self.tip.is_none()
+            && self.cargo.is_none()
+        {
+            self.deferred |= dirty;
+            return Ok(());
+        }
+        if self.deferred != 0 {
+            self.unseen = true;
+        }
+        let dirty = dirty | std::mem::take(&mut self.deferred);
         let grown = panel.as_ref().and_then(|p| Some((grows_from(st, &p.what)?, views::size(st, &sh, self.ctx, &p.what))));
         let mut places = layout::islands(st, &sh, &mut self.ctx, grown);
         // Adding a pin changes the width of the whole bar. Keep the switches under the pointer.
