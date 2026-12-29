@@ -346,6 +346,55 @@ pub enum Pill {
     Idle,
 }
 
+// Shared by the pill and Home. Drop repeats instead of scheduling them.
+// A quick title change should not turn a double click into a second skip.
+#[derive(Default)]
+pub struct MusicClicks {
+    pub pending: Option<os::media::Cmd>,
+    skip: Option<Instant>,
+    toggle: Option<Instant>,
+}
+
+impl MusicClicks {
+    pub fn accept(&mut self, cmd: os::media::Cmd, now: Instant) -> bool {
+        use os::{cloudmusic::Control, media::Cmd};
+        let recent = |t: Instant| now.saturating_duration_since(t) < Duration::from_millis(450);
+        match cmd {
+            Cmd::Prev | Cmd::Next | Cmd::Cloud(_, Control::Previous | Control::Next) => {
+                if self.pending.is_some() || self.skip.is_some_and(recent) {
+                    return false;
+                }
+                self.pending = Some(cmd);
+                self.skip = Some(now);
+            }
+            Cmd::Toggle | Cmd::Cloud(_, Control::Toggle) => {
+                if self.toggle.is_some_and(recent) {
+                    return false;
+                }
+                self.toggle = Some(now);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub fn label(&self) -> &'static str {
+        if smooth_core::i18n::tag().starts_with("zh") {
+            "切换中…"
+        } else {
+            "Switching…"
+        }
+    }
+
+    pub fn remaining(&self, now: Instant) -> Duration {
+        self.skip.map_or(Duration::ZERO, |t| Duration::from_secs(4).saturating_sub(now.saturating_duration_since(t)))
+    }
+
+    pub fn outdated(&self, sent: Instant) -> bool {
+        self.toggle.is_some_and(|t| sent < t) || self.skip.is_some_and(|t| sent < t)
+    }
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -373,6 +422,7 @@ pub struct State {
 
     pub track: Option<os::media::Track>,
     pub cloud: Option<os::cloudmusic::Target>,
+    pub music_clicks: MusicClicks,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
@@ -475,6 +525,50 @@ fn live_cloud_title() {
 }
 
 #[test]
+fn slow_song_change_drops_repeats_and_keeps_the_pill() {
+    use os::{cloudmusic::Control, media::Cmd};
+    let mut st = State::new(Default::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "zh-cn", accent: None });
+    st.cfg.home.media = true;
+    st.wins.push(os::wins::Win { hwnd: 3, pid: 4, exe: "cloudmusic.exe".into(), title: "A - Artist".into(), aumid: String::new(), minimized: true, monitor: 1 });
+    assert!(st.refresh_caption());
+    let target = st.cloud.unwrap();
+    let next = Cmd::Cloud(target, Control::Next);
+    let prev = Cmd::Cloud(target, Control::Previous);
+    let now = Instant::now();
+    assert!(st.music_clicks.accept(next, now));
+    assert!(!st.check_song(target, "A - Artist".into()));
+    st.wins[0].title = "网易云音乐".into();
+    assert!(!st.refresh_caption());
+    assert_eq!(st.track.as_ref().unwrap().title, "A");
+    for i in 1..=15 {
+        assert!(!st.music_clicks.accept(if i % 2 == 0 { prev } else { next }, now + Duration::from_millis(i * 200)));
+    }
+    assert_eq!(st.music_clicks.pending, Some(next));
+    assert_eq!(st.music_clicks.remaining(now + Duration::from_secs(4)), Duration::ZERO);
+    assert!(!st.check_song(os::cloudmusic::Target { pid: 5, ..target }, "B - Artist".into()));
+    assert!(st.check_song(target, "B - Artist".into()));
+    assert_eq!(st.track.as_ref().unwrap().title, "B");
+    assert_eq!(st.music_clicks.pending, None);
+    assert!(st.music_clicks.accept(prev, now + Duration::from_millis(3100)));
+}
+
+#[test]
+fn quick_song_change_and_toggle_dont_replay_double_clicks() {
+    use os::media::Cmd;
+    let mut clicks = MusicClicks::default();
+    let now = Instant::now();
+    assert!(clicks.accept(Cmd::Next, now));
+    clicks.pending = None;
+    assert!(!clicks.accept(Cmd::Next, now + Duration::from_millis(120)));
+    assert!(clicks.accept(Cmd::Prev, now + Duration::from_millis(500)));
+    assert!(clicks.accept(Cmd::Toggle, now + Duration::from_millis(550)));
+    assert!(!clicks.accept(Cmd::Toggle, now + Duration::from_millis(650)));
+    assert!(clicks.outdated(now + Duration::from_millis(530)));
+    assert!(!clicks.outdated(now + Duration::from_millis(680)));
+    assert!(clicks.accept(Cmd::Toggle, now + Duration::from_millis(1100)));
+}
+
+#[test]
 fn cloud_caption_requires_the_right_exe_and_a_song() {
     assert_eq!(cloud_caption(r"D:\CloudMusic\CloudMusic.EXE", "歌曲 - Live - 歌手"), Some(("歌曲 - Live", "歌手")));
     assert_eq!(cloud_caption("browser.exe", "歌曲 - 歌手"), None);
@@ -499,13 +593,21 @@ impl State {
             None
         };
         let Some((id, title, artist, target)) = found else {
+            // Some builds temporarily replace the title with the app name while buffering.
+            if let Some(os::media::Cmd::Cloud(target, _)) = self.music_clicks.pending {
+                if self.cfg.home.media && self.players.is_empty() && self.wins.iter().any(|w| (w.hwnd, w.pid) == (target.hwnd, target.pid)) {
+                    return false;
+                }
+            }
             self.cloud = None;
+            self.music_clicks.pending = None;
             return self.track.take().is_some();
         };
         let same = self.cloud.replace(target) == Some(target);
         if same && self.track.as_ref().is_some_and(|t| t.app == *id && t.title == title && t.artist == artist) {
             return false;
         }
+        self.music_clicks.pending = None;
         self.track = Some(os::media::Track {
             app: id.clone(),
             title: title.into(),
@@ -521,6 +623,20 @@ impl State {
             sources: 0,
         });
         true
+    }
+
+    // A skip may finish after the shell event or give no event at all.
+    // Update only the known window, without rebuilding the whole taskbar.
+    pub fn check_song(&mut self, target: os::cloudmusic::Target, caption: String) -> bool {
+        if self.cloud != Some(target) {
+            return false;
+        }
+        let Some(w) = self.wins.iter_mut().find(|w| w.hwnd == target.hwnd && w.pid == target.pid) else { return false };
+        if w.title == caption || cloud_caption(&w.exe, &caption).is_none() {
+            return false;
+        }
+        w.title = caption;
+        self.refresh_caption()
     }
 
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
@@ -548,6 +664,7 @@ impl State {
             wanted: Default::default(),
             track: None,
             cloud: None,
+            music_clicks: Default::default(),
             players: vec![],
             cover: None,
             levels: Default::default(),

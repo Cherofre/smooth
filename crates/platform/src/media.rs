@@ -9,6 +9,8 @@ use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
 use windows::Storage::Streams::*;
 
+pub(crate) const MAX_KEY_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+
 type Session = GlobalSystemMediaTransportControlsSession;
 type Manager = GlobalSystemMediaTransportControlsSessionManager;
 
@@ -96,8 +98,18 @@ struct Transport {
     session: Session,
     token: i64,
 }
+// Stamp at submission, not when rendering a button. A slow metadata read
+// must never turn an old click into a media key several seconds later.
+#[derive(Clone)]
+pub struct Remote(Sender<(Cmd, Instant)>);
+impl Remote {
+    pub fn send(&self, cmd: Cmd) -> std::result::Result<(), std::sync::mpsc::SendError<(Cmd, Instant)>> {
+        self.0.send((cmd, Instant::now()))
+    }
+}
+
 impl Transport {
-    fn new(key: u64, session: Session, tx: &Sender<Cmd>) -> Result<Self> {
+    fn new(key: u64, session: Session, tx: &Remote) -> Result<Self> {
         let app = session.SourceAppUserModelId()?.to_string();
         let tx = tx.clone();
         let token = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
@@ -173,7 +185,7 @@ struct Watch {
     tokens: [i64; 3],
 }
 impl Watch {
-    fn new(session: Session, tx: &Sender<Cmd>) -> Result<Watch> {
+    fn new(session: Session, tx: &Remote) -> Result<Watch> {
         let send = |c: Cmd| {
             let tx = tx.clone();
             move || {
@@ -224,8 +236,9 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
     })
 }
 
-pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cloud: Post<crate::cloudmusic::Reply>) -> Sender<Cmd> {
+pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cloud: Post<crate::cloudmusic::Reply>) -> Remote {
     let (tx, rx) = channel();
+    let tx = Remote(tx);
     let own = tx.clone();
     crate::util::thread("media", move || {
         let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
@@ -243,7 +256,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cl
         let mut picked: Option<String> = None;
         let mut song = (String::new(), String::new(), None);
         let mut last: Option<Track> = None;
-        let mut cmd = Cmd::Sessions;
+        let (mut cmd, mut sent) = (Cmd::Sessions, Instant::now());
         let mut transports = Vec::new();
         let mut players = Vec::new();
         let mut sequence = 0;
@@ -261,7 +274,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cl
                     .collect();
             }
             if let Cmd::Cloud(target, key) = cmd {
-                post_cloud(crate::cloudmusic::dispatch(&m, target, key));
+                post_cloud(crate::cloudmusic::dispatch(&m, target, key, sent));
             }
             if let Cmd::Preview(key, button) = cmd {
                 if let Some(p) = transports.iter().find(|p| p.key == key) {
@@ -291,6 +304,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cl
             if let Some(w) = &watch {
                 let s = &w.session;
                 let _ = match cmd {
+                    Cmd::Next | Cmd::Prev if sent.elapsed() > MAX_KEY_AGE => Ok(()),
                     Cmd::Toggle => s.TryTogglePlayPauseAsync().map(|_| ()),
                     Cmd::Next => s.TrySkipNextAsync().map(|_| ()),
                     Cmd::Prev => s.TrySkipPreviousAsync().map(|_| ()),
@@ -317,14 +331,14 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cl
                 last = now.clone();
                 post(now);
             }
-            cmd = match rx.recv() {
+            (cmd, sent) = match rx.recv() {
                 Ok(c) => c,
                 Err(_) => break,
             };
             // Players announce every change several times over.
             while cmd == Cmd::Changed {
                 match rx.try_recv() {
-                    Ok(c) => cmd = c,
+                    Ok(c) => (cmd, sent) = c,
                     Err(_) => break,
                 }
             }

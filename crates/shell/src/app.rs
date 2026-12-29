@@ -48,6 +48,7 @@ pub enum Tick {
     Tip,
     WheelTip,
     Cloud,
+    Skip,
     /// The pointer left a preview.
     Unhover,
     /// Nothing has come of what was started.
@@ -124,7 +125,7 @@ struct Passing {
 
 pub struct Services {
     pub audio: Sender<audio::Cmd>,
-    pub media: Sender<media::Cmd>,
+    pub media: media::Remote,
     pub net: Sender<net::Cmd>,
     /// While something needs them.
     pub notes: Option<Sender<notify::Cmd>>,
@@ -597,6 +598,27 @@ impl App {
             Tick::Paste => self.go_on_pasting(),
             Tick::Land => self.land(),
             Tick::Level => self.level(),
+            Tick::Skip => {
+                let Some(cmd) = self.st.music_clicks.pending else { return };
+                if let media::Cmd::Cloud(target, _) = cmd {
+                    if self.st.cloud == Some(target) && wins::pid(util::hwnd(target.hwnd)) == target.pid && self.st.check_song(target, wins::title(target.hwnd)) {
+                        self.dirty |= topic::MEDIA | topic::APPS;
+                        self.after(Tick::Cloud, 350);
+                        return;
+                    }
+                }
+                let left = self.st.music_clicks.remaining(Instant::now());
+                if left.is_zero() {
+                    self.st.music_clicks.pending = None;
+                    self.dirty |= topic::MEDIA;
+                    if self.st.cloud.is_some() {
+                        self.after(Tick::Windows, 0);
+                    }
+                } else {
+                    let step = if left > Duration::from_secs(3) { 90 } else { 220 };
+                    self.after(Tick::Skip, step.min(left.as_millis() as u64 + 1));
+                }
+            }
             Tick::Cloud => {
                 if let Some(target) = self.st.cloud {
                     let _ = self.to.media.send(media::Cmd::Cloud(target, os::cloudmusic::Control::Read));
@@ -947,11 +969,17 @@ impl App {
             Msg::Key(k) => self.key(k),
             Msg::Cloud(r) => {
                 use os::cloudmusic::Control;
-                if st.cloud != Some(r.target) {
+                if st.cloud != Some(r.target) || (r.key == Control::Read && st.music_clicks.outdated(r.sent)) {
                     return;
                 }
                 let Some(t) = st.track.as_mut().filter(|t| t.sources == 0) else { return };
                 if r.failed {
+                    if r.key == Control::Toggle {
+                        t.playing = !t.playing;
+                    } else {
+                        st.music_clicks.pending = None;
+                    }
+                    self.dirty |= topic::MEDIA;
                     self.say("网易云音乐", tr("That did not work"));
                     self.after(Tick::Windows, 100);
                     return;
@@ -963,12 +991,7 @@ impl App {
                     }
                 }
                 if r.key != Control::Read {
-                    if r.key == Control::Toggle {
-                        t.playing = !t.playing;
-                        self.dirty |= topic::MEDIA;
-                    }
                     self.later(Tick::Cloud, 1800);
-                    self.later(Tick::Windows, 550);
                 }
             }
             Msg::Players(players) => {
@@ -989,6 +1012,12 @@ impl App {
                         }
                     }
                     None => st.cover = None,
+                }
+                fn song(t: &media::Track) -> (&str, &str, &str, bool) {
+                    (&t.app, &t.title, &t.artist, t.sources == 0)
+                }
+                if st.music_clicks.pending.is_some() && st.track.as_ref().map(song) != t.as_ref().map(song) {
+                    st.music_clicks.pending = None;
                 }
                 st.track = t;
                 if st.refresh_caption() {

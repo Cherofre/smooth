@@ -1,6 +1,7 @@
 //! A caption-only CloudMusic client can register the Windows media keys without
 //! publishing an SMTC session. The key is global, so recheck at dispatch time.
 use crate::{audio, keys, util, wins};
+use std::time::Instant;
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub enum Control {
 pub struct Reply {
     pub target: Target,
     pub key: Control,
+    pub sent: Instant,
     pub playing: Option<bool>,
     pub failed: bool,
 }
@@ -37,8 +39,8 @@ fn allow(known: bool, count: Option<u32>, current: bool) -> bool {
     known && count == Some(0) && !current
 }
 
-pub(crate) fn dispatch(manager: &Manager, target: Target, key: Control) -> Reply {
-    let mut reply = Reply { target, key, playing: None, failed: false };
+pub(crate) fn dispatch(manager: &Manager, target: Target, key: Control, sent: Instant) -> Reply {
+    let mut reply = Reply { target, key, sent, playing: None, failed: false };
     if key == Control::Read {
         if target.valid() {
             reply.playing = audio::cloud_playing(target.pid);
@@ -46,7 +48,7 @@ pub(crate) fn dispatch(manager: &Manager, target: Target, key: Control) -> Reply
         return reply;
     }
     let count = manager.GetSessions().and_then(|v| v.Size()).ok();
-    reply.failed = !allow(target.valid(), count, manager.GetCurrentSession().is_ok()) || !keys::transport(key);
+    reply.failed = !allow(target.valid(), count, manager.GetCurrentSession().is_ok()) || sent.elapsed() > crate::media::MAX_KEY_AGE || !keys::transport(key);
     reply
 }
 

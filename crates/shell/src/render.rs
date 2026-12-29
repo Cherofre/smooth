@@ -88,7 +88,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
-        "cloud" | "cloud-paused" | "cloud-home" => {
+        "cloud" | "cloud-paused" | "cloud-home" | "cloud-skip" => {
             st.cloud = Some(os::cloudmusic::Target { hwnd: 0, pid: 0 });
             st.code = None;
             st.events.clear();
@@ -101,6 +101,9 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             t.cover = None;
             t.duration = 0.0;
             t.can_seek = false;
+            if name == "cloud-skip" {
+                st.music_clicks.accept(os::media::Cmd::Cloud(st.cloud?, os::cloudmusic::Control::Next), Instant::now());
+            }
             if name == "cloud-home" {
                 What::Home
             } else {

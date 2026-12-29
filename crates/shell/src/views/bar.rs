@@ -634,7 +634,11 @@ fn pill(f: &mut Flow, st: &State) {
                     ui.p.text(&t.title, title, style);
                 }
                 if let Some(a) = artist {
-                    ui.text(&t.artist, a, 11.5, 400, c.dim);
+                    if st.music_clicks.pending.is_some() {
+                        ui.text(st.music_clicks.label(), a, 11.5, 500, c.accent);
+                    } else {
+                        ui.text(&t.artist, a, 11.5, 400, c.dim);
+                    }
                 }
             });
             f.gap(6.0);
@@ -648,7 +652,10 @@ fn pill(f: &mut Flow, st: &State) {
                 let Some(cmd) = cmd else { continue };
                 f.add(if index == 1 { 32.0 } else { 28.0 }, |ui, r| {
                     let hit = r.center(r.w, 32.0);
-                    let ink = if index == 1 {
+                    let ink = if st.music_clicks.pending == Some(cmd) {
+                        ui.p.circle(r.cx(), r.cy(), 12.0, c.accent.alpha(0.20));
+                        c.accent
+                    } else if index == 1 {
                         ui.p.circle(r.cx(), r.cy(), 13.0, c.text);
                         if c.dark {
                             smooth_core::color::rgb(0x111114)

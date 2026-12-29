@@ -145,15 +145,23 @@ impl App {
                         return;
                     }
                 }
-                if c == media::Cmd::Toggle {
-                    // Do not wait for the player to answer.
+                if !self.st.music_clicks.accept(c, Instant::now()) {
+                    return;
+                }
+                if self.to.media.send(c).is_err() {
+                    self.st.music_clicks.pending = None;
+                    self.say(tr("Music"), tr("That did not work"));
+                    return;
+                }
+                if self.st.music_clicks.pending == Some(c) {
+                    self.dirty |= topic::MEDIA;
+                    self.later(Tick::Skip, if self.st.cloud.is_some() { 75 } else { 4000 });
+                }
+                if matches!(c, media::Cmd::Toggle | media::Cmd::Cloud(_, smooth_platform::cloudmusic::Control::Toggle)) {
                     if let Some(t) = &mut self.st.track {
                         (t.position, t.at, t.playing) = (t.now(), Instant::now(), !t.playing);
                         self.dirty |= topic::MEDIA;
                     }
-                }
-                if self.to.media.send(c).is_err() && matches!(c, media::Cmd::Cloud(..)) {
-                    self.say("网易云音乐", tr("That did not work"));
                 }
             }
             Act::Timer(s) => self.timer(s, false),

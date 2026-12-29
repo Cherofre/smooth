@@ -168,7 +168,12 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     let artist = if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist };
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
-    ui.text(artist, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
+    let byline = rect(top.x, top.y + 20.0, top.w, 18.0);
+    if st.music_clicks.pending.is_some() {
+        ui.text(st.music_clicks.label(), byline, 12.5, 500, c.accent);
+    } else {
+        ui.text(artist, byline, 12.5, 400, c.dim);
+    }
     if let Some(act) = open {
         let tw = ui.p.measure(&t.title, 14.5, 600).max(ui.p.measure(artist, 12.5, 400));
         let hit = rect(top.x - 4.0, top.y, (tw + 8.0).min(top.w + 4.0), top.h);
@@ -220,6 +225,11 @@ pub(super) fn transport_keys(
     let c = ui.c;
     let m = keys.center(128.0, 32.0);
     let [p, k, n] = [0.0, 48.0, 96.0].map(|x| rect(m.x + x, m.y, 32.0, 32.0));
+    for (r, cmd) in [(p, prev), (n, next)] {
+        if cmd.is_some() && ui.st.music_clicks.pending == cmd {
+            ui.p.circle(r.cx(), r.cy(), 15.0, c.accent.alpha(0.22));
+        }
+    }
     if let Some(cmd) = prev {
         ui.icon_button(p, g::PREV, tr("Previous"), Act::Media(cmd));
     }
