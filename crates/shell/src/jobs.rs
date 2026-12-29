@@ -201,17 +201,41 @@ pub struct StatsAsk {
     pub top: Option<bool>,
 }
 
+// Disk details/activity stay live. Free space on the passive bar may be 30 seconds old.
+fn read_disks(ask: StatsAsk, age: Option<Duration>) -> bool {
+    ask.disks && (ask.disk_activity || age.is_none_or(|d| d >= Duration::from_secs(30)))
+}
+
+#[test]
+fn only_passive_disk_space_is_cached() {
+    let bar = StatsAsk { disks: true, disk_activity: false, top: None };
+    assert!(read_disks(bar, None));
+    assert!(!read_disks(bar, Some(Duration::from_secs(29))));
+    assert!(read_disks(bar, Some(Duration::from_secs(30))));
+    assert!(read_disks(StatsAsk { disk_activity: true, ..bar }, Some(Duration::ZERO)));
+    assert!(!read_disks(StatsAsk { disks: false, ..bar }, None));
+}
+
 /// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
 pub fn stats(link: &Link) -> Sender<StatsAsk> {
     let (tx, rx) = channel::<StatsAsk>();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
+        let mut cached: Option<(Instant, Vec<os::stats::Disk>)> = None;
         while let Ok(mut ask) = rx.recv() {
             while let Ok(next) = rx.try_recv() {
                 ask = next;
             }
-            let now = s.sample(ask.disks, ask.disk_activity);
+            let scan = read_disks(ask, cached.as_ref().map(|(at, _)| at.elapsed()));
+            let mut now = s.sample(scan, ask.disk_activity);
+            if scan {
+                cached = Some((Instant::now(), now.disks.clone()));
+            } else if ask.disks {
+                if let Some((_, disks)) = &cached {
+                    now.disks.clone_from(disks);
+                }
+            }
             let list = match ask.top {
                 Some(m) => Some(s.top(6, m)),
                 None => {
