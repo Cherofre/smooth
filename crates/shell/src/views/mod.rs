@@ -65,6 +65,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
+        What::WheelVolume => format!("{} {}", tr("Volume"), bar::percent(if st.sound.muted { 0.0 } else { st.sound.volume })),
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
     }
 }
@@ -98,6 +99,7 @@ pub fn topics(w: &What) -> u32 {
         What::Carried(_) => APPS | ICONS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
+        What::WheelVolume => SOUND,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
     }
 }
@@ -169,6 +171,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
+        What::WheelVolume => bar::wheel_size(sh),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
@@ -191,6 +194,7 @@ pub fn radius(w: &What, h: f32) -> f32 {
         What::Menu(_) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
+        What::WheelVolume => h / 2.0,
         What::Widget(_) | What::Weather | What::Windows(_) => 24.0,
         _ => 28.0,
     }
@@ -209,6 +213,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::draw(ui, *q),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
+        What::WheelVolume => bar::wheel_volume(ui),
         What::Tip(t) => {
             let mut a = ui.p.area();
             if let Some(c) = swatch(t) {

@@ -46,6 +46,7 @@ pub enum Tick {
     Look,
     Cover,
     Tip,
+    WheelTip,
     /// The pointer left a preview.
     Unhover,
     /// Nothing has come of what was started.
@@ -612,6 +613,11 @@ impl App {
             }
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
+            Tick::WheelTip => {
+                if self.shown.wheel.take().is_some() {
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Tick::Unhover => {
                 if self.soft {
                     self.close(false);
@@ -1535,6 +1541,11 @@ impl App {
             });
             if s.side != side {
                 let from = self.along(&self.screens[n]);
+                if side != Side::Here && self.shown.wheel.is_some_and(|(m, _)| m == id) {
+                    self.shown.wheel = None;
+                    self.cancel(Tick::WheelTip);
+                    self.dirty |= topic::VIEW;
+                }
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
             }

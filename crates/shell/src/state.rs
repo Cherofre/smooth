@@ -43,6 +43,7 @@ pub enum What {
     Carried(isize),
     Menu(Menu),
     Tip(String),
+    WheelVolume,
     Settings(Page),
     Welcome(u8),
 }

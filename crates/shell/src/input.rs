@@ -309,6 +309,9 @@ impl App {
     }
     /// The pointer has rested on something long enough.
     pub fn show_tip(&mut self) {
+        if self.shown.wheel.is_some() {
+            return;
+        }
         let Some((win, slot, Some(place))) = self.hover else { return };
         let Some(n) = self.index(win) else { return };
         if !matches!(self.grab, Grab::None) || self.shown.menu.is_some() {
@@ -614,7 +617,17 @@ impl App {
             let steps = self.turned / 60;
             if steps != 0 {
                 self.turned -= steps * 60;
-                self.volume(steps);
+                self.adjust_volume(steps);
+                self.hide_tip();
+                // Keep both original hit regions, even when scrolling over the clock or media.
+                let monitor = self.screens[n].m.id;
+                if let Slot::Bar(i) = slot {
+                    if let Some(r) = self.screens[n].island(i) {
+                        self.shown.wheel = Some((monitor, rect(x - 1.0, r.y, 2.0, r.h)));
+                        self.later(Tick::WheelTip, 800);
+                        self.dirty |= topic::VIEW;
+                    }
+                }
             }
             return;
         }
@@ -626,16 +639,20 @@ impl App {
         self.point(n, Some((x, y)));
         self.point_clip();
     }
-    /// Louder or quieter, and show how much.
-    pub fn volume(&mut self, steps: i32) {
+    fn adjust_volume(&mut self, steps: i32) {
         let _ = self.to.audio.send(audio::Cmd::Step(steps));
-        self.st.sound.volume = (self.st.sound.volume + steps as f32 / 100.0).clamp(0.0, 1.0);
-        if steps > 0 {
-            self.st.sound.muted = false;
-        }
+        let sound = &mut self.st.sound;
+        sound.volume = (((sound.volume * 100.0).round() + steps as f32) / 100.0).clamp(0.0, 1.0);
+        sound.muted = sound.volume <= 0.001;
+        self.dirty |= topic::SOUND;
+    }
+    pub fn volume(&mut self, steps: i32) {
+        self.adjust_volume(steps);
         self.volume_shown();
     }
     pub fn volume_shown(&mut self) {
+        self.shown.wheel = None;
+        self.cancel(Tick::WheelTip);
         self.st.volume_until = Some(Instant::now() + Duration::from_millis(1500));
         self.dirty |= topic::SOUND | topic::PILL;
     }

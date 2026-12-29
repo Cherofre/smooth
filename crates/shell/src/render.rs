@@ -208,6 +208,16 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-language" => What::Menu(Menu::Language),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
+        "wheel" | "wheel-zero" | "wheel-max" | "wheel-low" => {
+            st.sound.volume = match name {
+                "wheel-zero" => 0.0,
+                "wheel-low" => 0.08,
+                "wheel-max" => 1.0,
+                _ => 0.62,
+            };
+            st.sound.muted = st.sound.volume == 0.0;
+            What::WheelVolume
+        }
         "tip" => What::Tip("Visual Studio Code".into()),
         "welcome0" => What::Welcome(0),
         "welcome1" => What::Welcome(1),

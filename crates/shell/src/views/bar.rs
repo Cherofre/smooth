@@ -226,6 +226,29 @@ pub fn volume_glyph(st: &State) -> char {
         _ => g::VOLUME[3],
     }
 }
+// Keep the rail and the value column stable even at 0%, 9% and 100%.
+const WHEEL_PAD: f32 = 11.0;
+const SPEAKER: f32 = 16.0;
+const RAIL: f32 = 52.0;
+pub fn wheel_size(sh: &Shared) -> (f32, f32) {
+    let value = sh.measure(&percent(1.0), 13.0, 600, None).0.ceil() + 2.0;
+    (2.0 * WHEEL_PAD + SPEAKER + 8.0 + RAIL + 6.0 + value, 34.0)
+}
+pub fn wheel_volume(ui: &mut Ui) {
+    let (s, c) = (&ui.st.sound, ui.c);
+    let volume = if s.muted { 0.0 } else { s.volume.clamp(0.0, 1.0) };
+    let mut row = ui.p.area().inset(WHEEL_PAD, 0.0);
+    ui.p.icon(volume_glyph(ui.st), row.cut_left(SPEAKER), 14.0, c.text);
+    row.cut_left(8.0);
+    let track = row.cut_left(RAIL).center(RAIL, 4.0);
+    ui.p.fill(track, 2.0, c.track);
+    if volume > 0.0 {
+        ui.p.fill(rect(track.x, track.y, (RAIL * volume).max(4.0), track.h), 2.0, c.accent);
+    }
+    row.cut_left(6.0);
+    ui.right(&percent(volume), row, 13.0, 600, c.text);
+}
+
 pub fn battery_glyph(b: &smooth_platform::power::Battery) -> char {
     let i = (b.percent as usize + 5) / 10;
     if b.plugged {

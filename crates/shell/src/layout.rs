@@ -119,6 +119,22 @@ mod tests {
         Gfx::fonts().unwrap()
     }
     #[test]
+    fn wheel_volume_never_resizes_or_reveals_the_bar() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        let old = islands(&st, &sh, &mut ctx, None);
+        let tip = crate::state::What::WheelVolume;
+        let size = crate::views::size(&st, &sh, ctx, &tip);
+        assert!(size.0 < 160.0 && size.1 <= 34.0);
+        for level in [0.0, 0.09, 0.33, 0.62, 0.98, 1.0] {
+            st.sound.volume = level;
+            st.sound.muted = level == 0.0;
+            assert_eq!(crate::views::size(&st, &sh, ctx, &tip), size);
+            assert_eq!(islands(&st, &sh, &mut ctx, None), old);
+            assert_ne!(st.pill(), crate::state::Pill::Volume);
+        }
+    }
+    #[test]
     fn tray_only_takes_space_for_visible_pins() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1920.0, 1080.0);
