@@ -372,6 +372,7 @@ pub struct State {
     pub wanted: RefCell<HashSet<String>>,
 
     pub track: Option<os::media::Track>,
+    pub cloud: Option<os::cloudmusic::Target>,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
@@ -437,8 +438,7 @@ pub struct State {
     pub autostart: bool,
 }
 
-// Some CloudMusic builds publish only their taskbar caption. Never turn an
-// inferred title into a player, playback state, position or a media-key target.
+// Only accept captions from the desktop client, never from a browser.
 fn cloud_caption<'a>(exe: &str, caption: &'a str) -> Option<(&'a str, &'a str)> {
     if !exe.rsplit(['\\', '/']).next()?.eq_ignore_ascii_case("cloudmusic.exe") {
         return None;
@@ -463,10 +463,12 @@ fn live_cloud_title() {
     assert!(!st.refresh_caption());
     let track = st.track.as_mut().unwrap();
     assert_eq!(track.sources, 0);
-    assert!(!track.playing && !track.can_seek);
+    assert!(!track.playing && !track.can_seek && track.can_next && track.can_prev);
+    assert!(st.cloud.is_some());
     track.sources = 1;
     st.wins.clear();
     assert!(!st.refresh_caption());
+    assert!(st.cloud.is_none());
     st.track.as_mut().unwrap().sources = 0;
     assert!(st.refresh_caption());
     assert!(st.track.is_none());
@@ -482,21 +484,26 @@ fn cloud_caption_requires_the_right_exe_and_a_song() {
 }
 
 impl State {
-    // sources == 0 is reserved for display-only metadata. A native session wins.
+    // sources == 0 is reserved for caption metadata. A native session wins.
     pub fn refresh_caption(&mut self) -> bool {
         if self.track.as_ref().is_some_and(|t| t.sources > 0) {
+            self.cloud = None;
             return false;
         }
         let found = if self.cfg.home.media && self.players.is_empty() {
             self.wins.iter().find_map(|w| {
                 let (title, artist) = cloud_caption(&w.exe, &w.title)?;
-                Some((self.owner.get(&w.hwnd).unwrap_or(&w.exe), title, artist))
+                Some((self.owner.get(&w.hwnd).unwrap_or(&w.exe), title, artist, os::cloudmusic::Target { hwnd: w.hwnd, pid: w.pid }))
             })
         } else {
             None
         };
-        let Some((id, title, artist)) = found else { return self.track.take().is_some() };
-        if self.track.as_ref().is_some_and(|t| t.app == *id && t.title == title && t.artist == artist) {
+        let Some((id, title, artist, target)) = found else {
+            self.cloud = None;
+            return self.track.take().is_some();
+        };
+        let same = self.cloud.replace(target) == Some(target);
+        if same && self.track.as_ref().is_some_and(|t| t.app == *id && t.title == title && t.artist == artist) {
             return false;
         }
         self.track = Some(os::media::Track {
@@ -504,12 +511,12 @@ impl State {
             title: title.into(),
             artist: artist.into(),
             cover: None,
-            playing: false,
+            playing: same && self.track.as_ref().is_some_and(|t| t.playing),
             position: 0.0,
             duration: 0.0,
             at: Instant::now(),
-            can_next: false,
-            can_prev: false,
+            can_next: true,
+            can_prev: true,
             can_seek: false,
             sources: 0,
         });
@@ -540,6 +547,7 @@ impl State {
             icons: Default::default(),
             wanted: Default::default(),
             track: None,
+            cloud: None,
             players: vec![],
             cover: None,
             levels: Default::default(),

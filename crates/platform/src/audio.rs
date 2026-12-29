@@ -179,6 +179,32 @@ fn sessions(d: &IMMDevice) -> Vec<Session> {
     out
 }
 
+/// On demand only. A paused DirectSound stream may stay active and silent for
+/// several seconds. Keep the last known state in that case. No audio capture.
+pub(crate) fn cloud_playing(pid: u32) -> Option<bool> {
+    let e = enumerator().ok()?;
+    let exe = process_path(pid)?;
+    let devices = unsafe { e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()? };
+    let mut live = false;
+    for i in 0..unsafe { devices.GetCount().ok()? } {
+        let Ok(d) = (unsafe { devices.Item(i) }) else { continue };
+        for (c, _, path) in controls(&d).unwrap_or_default() {
+            if !exe.eq_ignore_ascii_case(&path) {
+                continue;
+            }
+            unsafe {
+                if c.GetState().ok() == Some(AudioSessionStateActive) {
+                    live = true;
+                    if c.cast::<IAudioMeterInformation>().and_then(|m| m.GetPeakValue()).is_ok_and(|v| v > 0.00001) {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+    }
+    (!live).then_some(false)
+}
+
 /// Tracks which programs use a microphone.
 pub struct Ears {
     e: IMMDeviceEnumerator,

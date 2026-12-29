@@ -327,6 +327,30 @@ fn mask_key() -> bool {
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, dwExtraInfo: OURS, ..Default::default() } } }
 }
+fn transport_key(cmd: crate::cloudmusic::Control) -> Option<VIRTUAL_KEY> {
+    use crate::cloudmusic::Control::*;
+    match cmd {
+        Previous => Some(VK_MEDIA_PREV_TRACK),
+        Toggle => Some(VK_MEDIA_PLAY_PAUSE),
+        Next => Some(VK_MEDIA_NEXT_TRACK),
+        Read => None,
+    }
+}
+
+pub(crate) fn transport(cmd: crate::cloudmusic::Control) -> bool {
+    let Some(v) = transport_key(cmd) else { return false };
+    unsafe { SendInput(&[press(v, false), press(v, true)], size_of::<INPUT>() as i32) == 2 }
+}
+
+#[test]
+fn media_buttons_send_distinct_keys_and_read_sends_nothing() {
+    use crate::cloudmusic::Control::*;
+    assert_eq!(transport_key(Previous), Some(VK_MEDIA_PREV_TRACK));
+    assert_eq!(transport_key(Next), Some(VK_MEDIA_NEXT_TRACK));
+    assert_eq!(transport_key(Toggle), Some(VK_MEDIA_PLAY_PAUSE));
+    assert_eq!(transport_key(Read), None);
+}
+
 /// Press Ctrl+V for the user.
 pub fn paste() {
     unsafe {

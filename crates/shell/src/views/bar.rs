@@ -623,7 +623,7 @@ fn pill(f: &mut Flow, st: &State) {
             });
             f.gap(10.0);
             let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
-            let shown = if t.sources == 0 { 146.0 } else { w.clamp(60.0, 210.0) };
+            let shown = if t.sources == 0 { 116.0 } else { w.clamp(60.0, 150.0) };
             f.add(shown, |ui, r| {
                 let full = ui.p.measure(&t.title, 13.0, 600);
                 let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
@@ -637,12 +637,32 @@ fn pill(f: &mut Flow, st: &State) {
                     ui.text(&t.artist, a, 11.5, 400, c.dim);
                 }
             });
-            f.gap(14.0);
-            if t.sources == 0 {
-                return;
+            f.gap(6.0);
+            if t.sources > 0 {
+                f.add(22.0, |ui, r| ui.out.wave = Some((r.center(22.0, 18.0), music_color(st))));
+                f.gap(5.0);
             }
-            f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
-            f.gap(16.0);
+            let controls = super::home::music_commands(st);
+            let middle = if t.playing { (g::PAUSE, tr("Pause")) } else { (g::PLAY, tr("Play")) };
+            for (index, (cmd, (glyph, label))) in controls.into_iter().zip([(g::PREV, tr("Previous")), middle, (g::NEXT, tr("Next"))]).enumerate() {
+                let Some(cmd) = cmd else { continue };
+                f.add(if index == 1 { 32.0 } else { 28.0 }, |ui, r| {
+                    let hit = r.center(r.w, 32.0);
+                    let ink = if index == 1 {
+                        ui.p.circle(r.cx(), r.cy(), 13.0, c.text);
+                        if c.dark {
+                            smooth_core::color::rgb(0x111114)
+                        } else {
+                            Color::WHITE
+                        }
+                    } else {
+                        c.text
+                    };
+                    ui.p.icon(glyph, hit, if index == 1 { 12.0 } else { 13.0 }, ink);
+                    ui.spot(hit, label, 14.0, Act::Media(cmd)).tip = Some(label.into());
+                });
+            }
+            f.gap(8.0);
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };

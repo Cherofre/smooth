@@ -249,6 +249,9 @@ impl App {
         if let Some((_, slot, place)) = hit {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
             if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
+                if i == Island::Pill && self.st.cloud.is_some() && !self.waiting(Tick::Cloud) {
+                    self.after(Tick::Cloud, 0);
+                }
                 self.screens[n].lift(&self.st, i, true, self.motion);
             }
             if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {

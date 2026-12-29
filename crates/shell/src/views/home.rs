@@ -175,10 +175,6 @@ fn media(ui: &mut Ui, r: Rect) {
         let s = ui.spot(hit, tr("Open"), 8.0, act);
         s.detail = t.title.clone();
     }
-    if t.sources == 0 {
-        ui.text("网易云音乐", a.cut_bottom(26.0), 12.5, 400, c.dim);
-        return;
-    }
     let mut keys = a.cut_bottom(32.0);
     let now = t.now();
     if t.duration > 0.0 {
@@ -198,8 +194,19 @@ fn media(ui: &mut Ui, r: Rect) {
         ui.text(&countdown(now as i64), keys.cut_left(w), 11.5, 400, c.dim);
         ui.right(&countdown(t.duration as i64), keys.cut_right(w), 11.5, 400, c.dim);
     }
-    use smooth_platform::media::Cmd;
-    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev), Some(Cmd::Toggle), t.can_next.then_some(Cmd::Next));
+    let [prev, toggle, next] = music_commands(st);
+    transport_keys(ui, keys, t.playing, prev, toggle, next);
+}
+
+pub(super) fn music_commands(st: &State) -> [Option<smooth_platform::media::Cmd>; 3] {
+    use smooth_platform::{cloudmusic::Control, media::Cmd};
+    let Some(t) = &st.track else { return [None; 3] };
+    if t.sources == 0 {
+        let Some(target) = st.cloud.filter(|_| st.players.is_empty()) else { return [None; 3] };
+        [Control::Previous, Control::Toggle, Control::Next].map(|key| Some(Cmd::Cloud(target, key)))
+    } else {
+        [t.can_prev.then_some(Cmd::Prev), Some(Cmd::Toggle), t.can_next.then_some(Cmd::Next)]
+    }
 }
 
 pub(super) fn transport_keys(

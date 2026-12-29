@@ -68,6 +68,7 @@ pub enum Cmd {
     Other,
     Players,
     Preview(u64, Button),
+    Cloud(crate::cloudmusic::Target, crate::cloudmusic::Control),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -223,7 +224,7 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
     })
 }
 
-pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Sender<Cmd> {
+pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cloud: Post<crate::cloudmusic::Reply>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("media", move || {
@@ -258,6 +259,9 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                         Transport::new(sequence, s.clone(), &own).ok()
                     })
                     .collect();
+            }
+            if let Cmd::Cloud(target, key) = cmd {
+                post_cloud(crate::cloudmusic::dispatch(&m, target, key));
             }
             if let Cmd::Preview(key, button) = cmd {
                 if let Some(p) = transports.iter().find(|p| p.key == key) {

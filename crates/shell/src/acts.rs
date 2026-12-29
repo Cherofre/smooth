@@ -140,6 +140,11 @@ impl App {
             }
 
             Act::Media(c) => {
+                if let media::Cmd::Cloud(target, _) = c {
+                    if self.st.cloud != Some(target) || !self.st.players.is_empty() {
+                        return;
+                    }
+                }
                 if c == media::Cmd::Toggle {
                     // Do not wait for the player to answer.
                     if let Some(t) = &mut self.st.track {
@@ -147,7 +152,9 @@ impl App {
                         self.dirty |= topic::MEDIA;
                     }
                 }
-                let _ = self.to.media.send(c);
+                if self.to.media.send(c).is_err() && matches!(c, media::Cmd::Cloud(..)) {
+                    self.say("网易云音乐", tr("That did not work"));
+                }
             }
             Act::Timer(s) => self.timer(s, false),
             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),

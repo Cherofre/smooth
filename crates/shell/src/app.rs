@@ -47,6 +47,7 @@ pub enum Tick {
     Cover,
     Tip,
     WheelTip,
+    Cloud,
     /// The pointer left a preview.
     Unhover,
     /// Nothing has come of what was started.
@@ -266,7 +267,7 @@ impl App {
         st.autostart = crate::install::autostart();
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
-            media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
+            media: media::start(link.post(Msg::Track), link.post(Msg::Players), link.post(Msg::Cloud)),
             net: net::start(link.post(Msg::Net)),
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
             light: power::brightness(link.post(Msg::Screens)),
@@ -517,7 +518,7 @@ impl App {
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
             self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
-        } else if home && playing {
+        } else if home && playing && self.st.cloud.is_none() {
             self.after(Tick::Second, 1000);
         }
         // When does what the pill shows run out?
@@ -594,6 +595,11 @@ impl App {
             Tick::Paste => self.go_on_pasting(),
             Tick::Land => self.land(),
             Tick::Level => self.level(),
+            Tick::Cloud => {
+                if let Some(target) = self.st.cloud {
+                    let _ = self.to.media.send(media::Cmd::Cloud(target, os::cloudmusic::Control::Read));
+                }
+            }
             Tick::Windows => {
                 self.windows();
                 self.look_around();
@@ -924,10 +930,37 @@ impl App {
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
+            Msg::Cloud(r) => {
+                use os::cloudmusic::Control;
+                if st.cloud != Some(r.target) {
+                    return;
+                }
+                let Some(t) = st.track.as_mut().filter(|t| t.sources == 0) else { return };
+                if r.failed {
+                    self.say("网易云音乐", tr("That did not work"));
+                    self.after(Tick::Windows, 100);
+                    return;
+                }
+                if let Some(playing) = r.playing {
+                    if t.playing != playing {
+                        t.playing = playing;
+                        self.dirty |= topic::MEDIA;
+                    }
+                }
+                if r.key != Control::Read {
+                    if r.key == Control::Toggle {
+                        t.playing = !t.playing;
+                        self.dirty |= topic::MEDIA;
+                    }
+                    self.later(Tick::Cloud, 1800);
+                    self.later(Tick::Windows, 550);
+                }
+            }
             Msg::Players(players) => {
                 st.players = players;
                 if st.refresh_caption() {
                     self.dirty |= topic::MEDIA;
+                    self.after(Tick::Cloud, 250);
                 }
                 self.dirty |= topic::PLAYERS;
             }
@@ -943,7 +976,9 @@ impl App {
                     None => st.cover = None,
                 }
                 st.track = t;
-                st.refresh_caption();
+                if st.refresh_caption() {
+                    self.after(Tick::Cloud, 250);
+                }
                 self.dirty |= topic::MEDIA;
             }
             Msg::Levels(v) => {
@@ -1443,6 +1478,7 @@ impl App {
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         if st.refresh_caption() {
             self.dirty |= topic::MEDIA;
+            self.after(Tick::Cloud, 350);
         }
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
@@ -1724,6 +1760,9 @@ impl App {
             }
             What::Clips => self.open_clips(),
             What::Home => {
+                if self.st.cloud.is_some() {
+                    self.after(Tick::Cloud, 0);
+                }
                 self.st.day = self.st.today();
                 self.st.now = util::local_now();
             }
@@ -2179,6 +2218,7 @@ impl App {
             self.after(Tick::Agents, 0);
         }
         if was.home.media != now.home.media && self.st.refresh_caption() {
+            self.after(Tick::Cloud, 0);
             self.dirty |= topic::MEDIA;
         }
         if was.ai != now.ai {

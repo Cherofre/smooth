@@ -88,6 +88,25 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "cloud" | "cloud-paused" | "cloud-home" => {
+            st.cloud = Some(os::cloudmusic::Target { hwnd: 0, pid: 0 });
+            st.code = None;
+            st.events.clear();
+            st.players.clear();
+            let t = st.track.as_mut()?;
+            t.sources = 0;
+            t.playing = name != "cloud-paused";
+            t.title = "落日之后".into();
+            t.artist = "北岸乐队".into();
+            t.cover = None;
+            t.duration = 0.0;
+            t.can_seek = false;
+            if name == "cloud-home" {
+                What::Home
+            } else {
+                What::Island(Island::Pill)
+            }
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
