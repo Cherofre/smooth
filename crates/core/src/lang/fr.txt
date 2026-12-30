@@ -953,3 +953,7 @@ km/h = km/h
 10 s = 10 s
 20 s = 20 s
 Auto = Auto
+Floating music player = Lecteur de musique flottant
+Drag the song title to move it = Faites glisser le titre pour déplacer le lecteur
+Use Smooth Start in full-screen games = Menu Démarrer de Smooth dans les jeux en plein écran
+When off, Win opens and closes the Windows Start menu = Si désactivé, Win ouvre et ferme le menu Démarrer de Windows

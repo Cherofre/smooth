@@ -28,6 +28,8 @@ pub struct Icon {
     pub tip: String,
     pub image: Option<std::sync::Arc<Pixels>>,
     pub hidden: bool,
+    pub dim: bool,
+    pub exe: Option<std::sync::Arc<str>>,
     callback: u32,
     version: u32,
 }
@@ -51,12 +53,19 @@ impl Icon {
     }
 }
 
-fn pin_key(r: &Request, by_guid: bool) -> String {
+fn owner_path(window: isize) -> Option<std::sync::Arc<str>> {
+    if window == 0 {
+        return None;
+    }
+    crate::util::process_path(crate::wins::pid(hwnd(window))).map(Into::into)
+}
+
+fn pin_key(r: &Request, by_guid: bool, exe: Option<&str>) -> String {
     if by_guid {
         return format!("guid:{:032x}", r.guid);
     }
     let h = hwnd(r.hwnd);
-    if let Some(path) = crate::util::process_path(crate::wins::pid(h)) {
+    if let Some(path) = exe {
         return tray_key(&format!("app:{}", crate::util::file_stem(&path).to_lowercase()), r.uid);
     }
     // A higher-integrity process may not allow a query for its executable.
@@ -210,7 +219,8 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
                 return None;
             }
             let i = at.unwrap_or_else(|| {
-                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: pin_key(r, guid != 0), ..Default::default() });
+                let exe = owner_path(r.hwnd);
+                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: pin_key(r, guid != 0, exe.as_deref()), exe, ..Default::default() });
                 list.len() - 1
             });
             let before = list[i].clone();
@@ -218,6 +228,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             // A program that names its icon by GUID may leave its window out of later requests.
             // Keep the one we know, or the icon is taken for dead and removed.
             if r.hwnd != 0 {
+                if o.hwnd != r.hwnd {
+                    o.exe = owner_path(r.hwnd);
+                }
                 (o.hwnd, o.uid) = (r.hwnd, r.uid);
             }
             if r.flags & NIF_MESSAGE.0 != 0 {
@@ -228,9 +241,11 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             }
             if r.flags & NIF_ICON.0 != 0 {
                 // No picture is one half of blinking. The icon keeps its place until the other half comes.
+                o.dim = r.hicon == 0 && o.image.is_some();
                 if let (0, Some(p)) = (r.hicon, &mut o.image) {
                     std::sync::Arc::make_mut(p).bgra.fill(0);
                 } else if let Some(p) = image(r.hicon) {
+                    o.dim = o.image.is_some() && p.bgra.chunks_exact(4).all(|px| px[3] == 0);
                     if o.image.as_deref() != Some(&p) {
                         o.image = Some(p.into());
                     }
@@ -909,10 +924,16 @@ pub fn balloon_clicked(i: &Icon) -> bool {
 /// The icon under the pointer. Some programs show more than a tooltip then, and look only at that moment how things are.
 #[derive(Default)]
 pub struct Hover {
+    place: RECT,
+    pid: u32,
+    preview: Option<isize>,
     /// With the place of the pointer, and whether it has rested there.
     over: Option<(Icon, (i32, i32), bool)>,
 }
 impl Hover {
+    pub fn active(&self) -> bool {
+        self.over.is_some()
+    }
     pub fn to(&mut self, i: &Icon, x: i32, y: i32, place: RECT) {
         // The picture, the text and the place in the list may change meanwhile.
         let same = |o: &Icon| (o.hwnd, o.uid, o.guid, o.callback, o.version) == (i.hwnd, i.uid, i.guid, i.callback, i.version);
@@ -921,8 +942,10 @@ impl Hover {
             if !reachable(i) {
                 return;
             }
+            self.pid = owner_pid(i);
             self.over = Some((i.clone(), (i32::MIN, 0), false));
         }
+        self.place = place;
         let Some((_, at, _)) = &mut self.over else { return };
         // Known before the owner hears of the pointer, since it may ask at once.
         *HOVERED.lock().unwrap() = Some(Located::new(i, place));
@@ -941,13 +964,124 @@ impl Hover {
         }
     }
     pub fn end(&mut self) {
+        let entering = self.entering_preview();
         let Some((i, (x, y), rested)) = self.over.take() else { return };
+        self.preview = None;
         *HOVERED.lock().unwrap() = None;
+        if entering || owner_pid(&i) != self.pid {
+            return;
+        }
         tell(&i, WM_MOUSELEAVE, x, y);
         if rested && i.version >= 4 {
             tell(&i, NIN_POPUPCLOSE, x, y);
         }
     }
+}
+
+impl Hover {
+    /// The client places this popup at Explorer's taskbar edge even inside
+    /// the expanded tray. Only move its own unread popup during a matching hover.
+    pub fn align_wecom(&mut self, window: isize) -> bool {
+        use windows::Win32::Graphics::Gdi::*;
+        let h = hwnd(window);
+        let Some((icon, _, _)) = &self.over else { return false };
+        if !icon.exe.as_deref().is_some_and(|p| p.rsplit(['\\', '/']).next().is_some_and(|s| s.eq_ignore_ascii_case("WXWork.exe")))
+            || crate::wins::pid(h) != self.pid
+            || crate::wins::class(h) != "WeWorkNewTipsWindow"
+            || owner_pid(icon) != self.pid
+        {
+            return false;
+        }
+        unsafe {
+            let mut popup = RECT::default();
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !IsWindowVisible(h).as_bool() || GetWindowRect(h, &mut popup).is_err() || !GetMonitorInfoW(MonitorFromRect(&self.place, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+                return false;
+            }
+            let Some((x, y)) = preview_position(self.place, popup, info.rcWork) else { return false };
+            self.preview = Some(window);
+            if (popup.left, popup.top) == (x, y) {
+                return true;
+            }
+            SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok()
+        }
+    }
+
+    pub fn check_position(&mut self) {
+        if let Some(h) = self.preview {
+            self.align_wecom(h);
+        }
+    }
+
+    fn entering_preview(&self) -> bool {
+        let Some(window) = self.preview else { return false };
+        let h = hwnd(window);
+        let mut r = RECT::default();
+        let (x, y) = crate::util::cursor();
+        unsafe { crate::wins::pid(h) == self.pid && IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y) }
+    }
+
+    /// Check only on tooltip delivery. A nearby popup from the same program
+    /// should not be obscured by our label. Never inspect its text or controls.
+    pub fn popup_visible(&self) -> bool {
+        if self.over.is_none() {
+            return false;
+        }
+        struct Query {
+            pid: u32,
+            place: RECT,
+            found: bool,
+        }
+        unsafe extern "system" fn check(h: HWND, data: LPARAM) -> BOOL {
+            unsafe {
+                let q = &mut *(data.0 as *mut Query);
+                if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || crate::wins::pid(h) != q.pid {
+                    return true.into();
+                }
+                let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                if style & WS_POPUP.0 == 0 && ex & WS_EX_TOOLWINDOW.0 == 0 {
+                    return true.into();
+                }
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_ok() && nearby(q.place, r) {
+                    q.found = true;
+                    return false.into();
+                }
+                true.into()
+            }
+        }
+        let mut query = Query { pid: self.pid, place: self.place, found: false };
+        unsafe {
+            let _ = EnumWindows(Some(check), LPARAM(&mut query as *mut _ as isize));
+        }
+        query.found
+    }
+}
+
+fn preview_position(icon: RECT, popup: RECT, work: RECT) -> Option<(i32, i32)> {
+    let (w, h) = (popup.right - popup.left, popup.bottom - popup.top);
+    if w <= 0 || h <= 0 || w > work.right - work.left || h > work.bottom - work.top {
+        return None;
+    }
+    let x = (icon.left + (icon.right - icon.left - w) / 2).clamp(work.left, work.right - w);
+    let above = icon.top - h;
+    let below = icon.bottom;
+    let y = if above >= work.top {
+        above
+    } else if below + h <= work.bottom {
+        below
+    } else if icon.top - work.top >= work.bottom - icon.bottom {
+        work.top
+    } else {
+        work.bottom - h
+    };
+    Some((x, y.clamp(work.top, work.bottom - h)))
+}
+
+fn nearby(i: RECT, r: RECT) -> bool {
+    let margin = (i.bottom - i.top).max(24) * 2;
+    r.right > r.left && r.bottom > r.top && r.left < i.right + margin && r.right > i.left - margin && r.top < i.bottom + margin && r.bottom > i.top - margin
 }
 
 /// Tell the icon's owner it was clicked at a point on screen. `place`: where the icon itself is.
@@ -1176,6 +1310,28 @@ mod tests {
         assert_eq!(go(MODIFY, 0), (true, Some(0)));
         assert_eq!(go(MODIFY, 1), (true, Some(255)));
     }
+    #[test]
+    fn unread_popup_is_flush_with_hover_target() {
+        let work = RECT { left: 1920, top: -126, right: 4480, bottom: 1314 };
+        let popup = RECT { left: 3386, top: 1156, right: 3606, bottom: 1265 };
+        let icon = RECT { left: 3497, top: 1052, right: 3535, bottom: 1090 };
+        assert_eq!(preview_position(icon, popup, work), Some((3406, 943)));
+        let corner = RECT { left: 1922, top: -120, right: 1960, bottom: -82 };
+        assert_eq!(preview_position(corner, popup, work), Some((1920, -82)));
+        let left = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let scaled = RECT { left: -78, top: 830, right: -2, bottom: 906 };
+        assert_eq!(preview_position(scaled, popup, left), Some((-220, 721)));
+        assert_eq!(preview_position(icon, RECT::default(), work), None);
+    }
+
+    #[test]
+    fn popup_must_be_near_the_icon() {
+        let place = RECT { left: -100, top: 70, right: -60, bottom: 110 };
+        assert!(nearby(place, RECT { left: -300, top: -200, right: -50, bottom: 60 }));
+        assert!(!nearby(place, RECT { left: 100, top: 70, right: 200, bottom: 210 }));
+        assert!(!nearby(place, RECT::default()));
+    }
+
     #[test]
     fn an_icon_hears_of_the_pointer() {
         const CALLBACK: u32 = WM_APP + 8;

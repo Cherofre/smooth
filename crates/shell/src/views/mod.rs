@@ -52,6 +52,7 @@ pub mod topic {
     pub const KEYBOARD: u32 = 1 << 28;
     /// Another second on the clock of the bar.
     pub const SECOND: u32 = 1 << 29;
+    pub const POSITION: u32 = 1 << 31;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -63,6 +64,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Player => tr("Music").into(),
         What::StartFolder(_) => st.start_folder().map_or_else(|| tr("Folder").into(), |f| f.name.clone()),
         What::Calendar => tr("Calendar").into(),
+        What::FloatingMusic => st.track.as_ref().map_or_else(|| tr("Music").into(), |t| format!("{} – {}", t.title, t.artist)),
         What::Start => tr("Start").into(),
         What::Code => tr("Login code").into(),
         What::Clips => tr("Clipboard").into(),
@@ -83,6 +85,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
         What::Note => tr("Notifications").into(),
+        What::WheelVolume => format!("{} {}", tr("Volume"), bar::percent(if st.sound.muted { 0.0 } else { st.sound.volume })),
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
     }
 }
@@ -125,6 +128,8 @@ pub fn topics(w: &What) -> u32 {
         What::Menu(Menu::Desktops) => VIEW | APPS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
+        What::WheelVolume => SOUND,
+        What::FloatingMusic => MEDIA | ICONS | PLAYERS,
         What::Note => NOTES | ICONS,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | PLAYERS,
     }
@@ -217,6 +222,8 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
+        What::WheelVolume => bar::wheel_size(sh),
+        What::FloatingMusic => home::PLAYER_SIZE,
         What::Note => note::size(st, sh),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(640.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
@@ -240,6 +247,8 @@ pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
+        What::WheelVolume => h / 2.0,
+        What::FloatingMusic => 20.0,
         What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
         _ => 28.0,
     };
@@ -263,6 +272,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
         What::Note => note::draw(ui),
+        What::WheelVolume => bar::wheel_volume(ui),
+        What::FloatingMusic => home::floating_music(ui),
         What::Tip(t) => {
             let mut a = ui.p.area();
             if let Some(c) = swatch(t) {

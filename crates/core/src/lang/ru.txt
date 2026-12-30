@@ -561,6 +561,8 @@ Windows of these apps stay out of the bar and Alt+Tab, as in Windows. Switch on 
 Asks to be left out = Просит не показывать
 Lets clicks through = Пропускает щелчки
 What the pill opens = Содержимое капсулы
+Floating music player = Плавающий плеер
+Drag the song title to move it = Перетащите за название трека
 Music = Музыка
 Timer and focus = Таймер и фокус
 Remembers what you copied = Сохраняет скопированное
@@ -638,6 +640,8 @@ Ignore when it flashes = Не обращать внимания на миган�
 Keep {} quiet = Заглушить {}
 Wants your attention = Требует внимания
 Taken over from Windows = Вместо действий Windows
+Use Smooth Start in full-screen games = Меню «Пуск» Smooth в полноэкранных играх
+When off, Win opens and closes the Windows Start menu = Если выключено, Win открывает и закрывает меню «Пуск» Windows
 Windows key = Клавиша Windows
 Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X = Пуск, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X
 System tools = Системные инструменты

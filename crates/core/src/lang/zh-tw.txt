@@ -563,6 +563,8 @@ Windows of these apps stay out of the bar and Alt+Tab, as in Windows. Switch on 
 Asks to be left out = 要求不顯示
 Lets clicks through = 允許點擊穿透
 What the pill opens = 膠囊列展開後的內容
+Floating music player = 浮動音樂播放器
+Drag the song title to move it = 拖曳歌名即可移動
 Music = 音樂
 Timer and focus = 計時器與專注
 Remembers what you copied = 記住你複製的內容
@@ -640,6 +642,8 @@ Ignore when it flashes = 忽略其閃爍
 Keep {} quiet = 不再提示 {} 的通知
 Wants your attention = 需要你的注意
 Taken over from Windows = 從 Windows 接管的按鍵
+Use Smooth Start in full-screen games = 全螢幕遊戲時接管 Win 鍵
+When off, Win opens and closes the Windows Start menu = 關閉後，按 Win 開啟或收合 Windows 開始功能表
 Windows key = Windows 鍵
 Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X = Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X
 System tools = 系統工具

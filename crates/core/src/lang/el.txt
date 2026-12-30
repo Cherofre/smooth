@@ -951,3 +951,7 @@ km/h = χλμ/ώ
 20 s = 20 δ
 Auto = Αυτόματο
 Every app = Όλες οι εφαρμογές
+Floating music player = Αιωρούμενο πρόγραμμα αναπαραγωγής μουσικής
+Drag the song title to move it = Σύρετε τον τίτλο του τραγουδιού για μετακίνηση
+Use Smooth Start in full-screen games = Μενού Έναρξη του Smooth σε παιχνίδια πλήρους οθόνης
+When off, Win opens and closes the Windows Start menu = Όταν είναι ανενεργό, το Win ανοίγει και κλείνει το μενού Έναρξη των Windows

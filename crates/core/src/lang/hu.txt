@@ -561,6 +561,8 @@ Windows of these apps stay out of the bar and Alt+Tab, as in Windows. Switch on 
 Asks to be left out = Kéri, hogy maradjon ki
 Lets clicks through = Átengedi a kattintásokat
 What the pill opens = Mit nyit meg a pirula
+Floating music player = Lebegő zenelejátszó
+Drag the song title to move it = A szám címét húzva mozgatható
 Music = Zene
 Timer and focus = Időzítő és fókusz
 Remembers what you copied = Emlékszik arra, amit másoltál
@@ -638,6 +640,8 @@ Ignore when it flashes = Villogás figyelmen kívül hagyása
 Keep {} quiet = {} elnémítása
 Wants your attention = A figyelmedet kéri
 Taken over from Windows = Átvéve a Windows-tól
+Use Smooth Start in full-screen games = Smooth Start menü teljes képernyős játékokban
+When off, Win opens and closes the Windows Start menu = Kikapcsolva a Win a Windows Start menüjét nyitja és zárja
 Windows key = Windows billentyű
 Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X = Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X
 System tools = Rendszereszközök

@@ -10,6 +10,8 @@ use windows::Media::Control::*;
 use windows::Storage::Streams::*;
 use windows_future::{AsyncStatus, IAsyncOperation};
 
+pub(crate) const MAX_KEY_AGE: Duration = Duration::from_millis(500);
+
 type Session = GlobalSystemMediaTransportControlsSession;
 type Manager = GlobalSystemMediaTransportControlsSessionManager;
 
@@ -71,6 +73,7 @@ pub enum Cmd {
     Source(usize),
     Players,
     Preview(u64, Button),
+    Cloud(crate::cloudmusic::Target, crate::cloudmusic::Control),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,8 +101,18 @@ struct Transport {
     session: Session,
     token: i64,
 }
+// Stamp at submission, not when rendering a button. A slow metadata read
+// must never turn an old click into a media key several seconds later.
+#[derive(Clone)]
+pub struct Remote(Sender<(Cmd, Instant)>);
+impl Remote {
+    pub fn send(&self, cmd: Cmd) -> std::result::Result<(), std::sync::mpsc::SendError<(Cmd, Instant)>> {
+        self.0.send((cmd, Instant::now()))
+    }
+}
+
 impl Transport {
-    fn new(key: u64, session: Session, tx: &Sender<Cmd>) -> Result<Self> {
+    fn new(key: u64, session: Session, tx: &Remote) -> Result<Self> {
         let app = session.SourceAppUserModelId()?.to_string();
         let tx = tx.clone();
         let token = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
@@ -167,15 +180,15 @@ struct News {
 const SETTLE: Duration = Duration::from_millis(40);
 
 /// All the news of a moment, up to the first thing the user wants, which does not wait.
-fn gather(first: Cmd, rx: &Receiver<Cmd>) -> (News, Option<Cmd>) {
+fn gather(first: (Cmd, Instant), rx: &Receiver<(Cmd, Instant)>) -> (News, Option<(Cmd, Instant)>) {
     let (mut news, mut next, until) = (News::default(), first, Instant::now() + SETTLE);
     loop {
-        match next {
+        match next.0 {
             Cmd::Sessions => news.sessions = true,
             Cmd::Players => news.players = true,
             Cmd::Song => news.song = true,
             Cmd::Changed => {}
-            wish => return (news, Some(wish)),
+            _ => return (news, Some(next)),
         }
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(c) => next = c,
@@ -244,7 +257,7 @@ struct Watch {
     tokens: [i64; 3],
 }
 impl Watch {
-    fn new(session: Session, tx: &Sender<Cmd>) -> Result<Watch> {
+    fn new(session: Session, tx: &Remote) -> Result<Watch> {
         let send = |c: Cmd| {
             let tx = tx.clone();
             move || {
@@ -308,8 +321,9 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), all: &[Sessio
     })
 }
 
-pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Sender<Cmd> {
+pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cloud: Post<crate::cloudmusic::Reply>) -> Remote {
     let (tx, rx) = channel();
+    let tx = Remote(tx);
     let own = tx.clone();
     crate::util::thread("media", move || {
         let Some(m) = manager() else { return };
@@ -329,7 +343,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         // Has a missing cover been asked for a second time?
         let mut again = false;
         let mut last: Option<Track> = None;
-        let (mut news, mut wish) = (News { sessions: true, ..Default::default() }, None);
+        let (mut news, mut wish, mut sent) = (News { sessions: true, ..Default::default() }, None, Instant::now());
         let mut transports = Vec::new();
         let mut players = Vec::new();
         let mut sequence = 0;
@@ -350,6 +364,9 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                         }
                     })
                     .collect();
+            }
+            if let Some(Cmd::Cloud(target, key)) = wish {
+                post_cloud(crate::cloudmusic::dispatch(&m, target, key, sent));
             }
             if let Some(Cmd::Preview(key, button)) = wish {
                 if let Some(p) = transports.iter().find(|p| p.key == key) {
@@ -393,6 +410,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             if let Some(w) = &watch {
                 let s = &w.session;
                 let _ = match wish {
+                    Some(Cmd::Next | Cmd::Prev) if sent.elapsed() > MAX_KEY_AGE => Ok(()),
                     Some(Cmd::Toggle) => s.TryTogglePlayPauseAsync().map(|_| ()),
                     Some(Cmd::Next) => s.TrySkipNextAsync().map(|_| ()),
                     Some(Cmd::Prev) => s.TrySkipPreviousAsync().map(|_| ()),
@@ -424,7 +442,16 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 post(now);
             }
             (news, wish) = match rx.recv() {
-                Ok(c) => gather(c, &rx),
+                Ok(c) => {
+                    let (news, wish) = gather(c, &rx);
+                    (
+                        news,
+                        wish.map(|(cmd, at)| {
+                            sent = at;
+                            cmd
+                        }),
+                    )
+                }
                 Err(_) => break,
             };
         }
@@ -460,10 +487,12 @@ mod tests {
     #[test]
     fn news_come_together_and_wishes_at_once() {
         let (tx, rx) = channel();
+        let tx = Remote(tx);
         [Cmd::Players, Cmd::Changed, Cmd::Song, Cmd::Changed].iter().for_each(|c| tx.send(*c).unwrap());
-        assert_eq!(gather(Cmd::Changed, &rx), (News { players: true, song: true, sessions: false }, None));
+        assert_eq!(gather((Cmd::Changed, Instant::now()), &rx), (News { players: true, song: true, sessions: false }, None));
         [Cmd::Toggle, Cmd::Changed].iter().for_each(|c| tx.send(*c).unwrap());
-        assert_eq!(gather(Cmd::Sessions, &rx), (News { sessions: true, ..Default::default() }, Some(Cmd::Toggle)));
-        assert_eq!(rx.try_recv(), Ok(Cmd::Changed), "what came later is still there");
+        let (news, wish) = gather((Cmd::Sessions, Instant::now()), &rx);
+        assert_eq!((news, wish.map(|w| w.0)), (News { sessions: true, ..Default::default() }, Some(Cmd::Toggle)));
+        assert_eq!(rx.try_recv().map(|v| v.0), Ok(Cmd::Changed), "what came later is still there");
     }
 }

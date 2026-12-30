@@ -5,7 +5,7 @@ fn main() {
     r.set_icon("res/smooth.ico")
         .set_manifest_file("res/smooth.manifest")
         .set("ProductName", "Smooth")
-        .set("FileDescription", "Smooth")
+        .set("FileDescription", &format!("Smooth {} (custom)", env!("CARGO_PKG_VERSION")))
         .set("CompanyName", "Smooth contributors")
         .set("OriginalFilename", "smooth.exe")
         .set("InternalName", "smooth")

@@ -952,3 +952,7 @@ km/h = km/t
 20 s = 20 s
 Auto = Auto
 Every app = Alle apper
+Floating music player = Flytende musikkspiller
+Drag the song title to move it = Dra i sangtittelen for å flytte spilleren
+Use Smooth Start in full-screen games = Bruk startmenyen i Smooth i fullskjermspill
+When off, Win opens and closes the Windows Start menu = Når dette er av, åpner og lukker Win startmenyen i Windows

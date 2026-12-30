@@ -944,6 +944,8 @@ pub struct Home {
     pub media: bool,
     /// The pill shows a new song for a moment, whatever else it has to say.
     pub new_songs: bool,
+    pub floating_music: bool,
+    pub music_position: Option<FloatingPosition>,
     pub timer: bool,
     pub stash: bool,
     pub todo: bool,
@@ -958,6 +960,14 @@ pub struct Home {
     pub remind_minutes: i64,
     /// Ring when a timer ends, instead of a short sound.
     pub ring: bool,
+}
+
+/// Fractions of the space available for movement, from 0 to u16::MAX.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FloatingPosition {
+    pub monitor: String,
+    pub x: u16,
+    pub y: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1033,6 +1043,8 @@ pub struct Alerts {
 #[serde(default)]
 pub struct Games {
     pub step_aside: bool,
+    /// Standalone Win in a full-screen game, independent of desktop shortcuts.
+    pub win_key: bool,
     pub exes: Vec<String>,
 }
 
@@ -1223,6 +1235,8 @@ impl Default for Home {
     fn default() -> Self {
         Self {
             media: true,
+            floating_music: false,
+            music_position: None,
             new_songs: false,
             timer: true,
             stash: true,
@@ -1299,7 +1313,7 @@ impl Default for Alerts {
 }
 impl Default for Games {
     fn default() -> Self {
-        Self { step_aside: true, exes: vec![] }
+        Self { step_aside: true, win_key: false, exes: vec![] }
     }
 }
 impl Default for Feeds {
@@ -1492,6 +1506,15 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
+    fn games_default_to_native_start_without_changing_desktop_shortcuts() {
+        let mut c = Config::parse("[general]\nwin_key = true\n[games]\nstep_aside = true\nexes = ['game.exe']");
+        assert!(c.general.win_key && !c.games.win_key);
+        c.general.win_key = false;
+        c.games.win_key = true;
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+
+    #[test]
     fn a_reset_touches_only_what_it_names() {
         let mut c = Config::default();
         c.bar.pins = Some(vec!["a".into()]);
@@ -1632,6 +1655,9 @@ mod tests {
         c.bar.profiles.insert("a".into(), Profile { name: "Work".into(), command: "\"C:\\b.exe\" --profile=2".into(), ..Default::default() });
         assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
         c.bar.floating_panels = true;
+        assert!(!Config::parse("[home]\nmedia = true").home.floating_music);
+        c.home.floating_music = true;
+        c.home.music_position = Some(FloatingPosition { monitor: r"\\.\DISPLAY2".into(), x: u16::MAX, y: 3400 });
         assert!(!c.bar.order.contains(&Island::ShowDesktop));
         c.bar.order.push(Island::ShowDesktop);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);

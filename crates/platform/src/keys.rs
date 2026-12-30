@@ -66,6 +66,18 @@ pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
+// The Windows search host can also be the first window shown for a bare Win in a game.
+// Remember only the time of an explicit search shortcut, not individual keystrokes.
+static GAME_SEARCH: AtomicU64 = AtomicU64::new(0);
+
+fn game_search_shortcut(win_only: bool, win: bool, shift: bool, key: VIRTUAL_KEY) -> bool {
+    win_only && win && !shift && matches!(key, VK_S | VK_Q)
+}
+
+pub(crate) fn game_search_requested() -> bool {
+    let last = GAME_SEARCH.load(Relaxed);
+    last != 0 && unsafe { GetTickCount64() }.saturating_sub(last) < 1200
+}
 
 /// Seconds since keys for a screenshot were pressed: Print Screen or Win+Shift+S.
 pub fn since_snip() -> Option<u64> {
@@ -79,6 +91,7 @@ const SHIFTS: [VIRTUAL_KEY; 3] = [VK_LSHIFT, VK_RSHIFT, VK_SHIFT];
 #[derive(Debug)]
 struct Machine {
     win: bool,
+    start: bool,
     /// By a finger, not by a program.
     by_hand: bool,
     /// Windows itself has seen a Win key held during this press.
@@ -111,6 +124,7 @@ impl Default for Machine {
     fn default() -> Self {
         Self {
             win: false,
+            start: false,
             by_hand: false,
             win_async: false,
             win_at: 0,
@@ -242,7 +256,8 @@ impl Machine {
                     if !was && !self.win {
                         let with = self.alt || self.shift || self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
                         (self.win, self.win_async, self.used, self.with, self.kept, self.win_at) = (true, false, false, with, false, now);
-                        self.hidden = on.deaf && !on.their_start && (on.win || on.win_only);
+                        self.start = !on.their_start && (on.win || on.win_only);
+                        self.hidden = on.deaf && self.start;
                     }
                     if self.hidden {
                         self.win_at = now;
@@ -254,7 +269,7 @@ impl Machine {
                     // Still holding an Alt that came after Win, even one whose press passed for a repeat above.
                     self.used |= self.held_alt && !self.with;
                     // In a game Ctrl or Shift is often held for the game itself.
-                    if active && !self.used && (self.kept || !on.their_start && (on.win_only || on.win && !self.with)) {
+                    if active && !self.used && (self.kept || self.start && !on.their_start && (on.win_only || on.win && !self.with)) {
                         // Again, for those who hold Win back and give it to Windows only after the other key.
                         out.mask = true;
                         if !self.kept && !self.with {
@@ -463,6 +478,30 @@ pub(crate) fn ctrl_esc() -> bool {
     unsafe { SendInput(&[press(VK_CONTROL, false), press(VK_ESCAPE, false), press(VK_ESCAPE, true), press(VK_CONTROL, true)], size_of::<INPUT>() as i32) == 4 }
 }
 /// Press Ctrl+V for the user.
+fn transport_key(cmd: crate::cloudmusic::Control) -> Option<VIRTUAL_KEY> {
+    use crate::cloudmusic::Control::*;
+    match cmd {
+        Previous => Some(VK_MEDIA_PREV_TRACK),
+        Toggle => Some(VK_MEDIA_PLAY_PAUSE),
+        Next => Some(VK_MEDIA_NEXT_TRACK),
+        Read => None,
+    }
+}
+
+pub(crate) fn transport(cmd: crate::cloudmusic::Control) -> bool {
+    let Some(v) = transport_key(cmd) else { return false };
+    unsafe { SendInput(&[press(v, false), press(v, true)], size_of::<INPUT>() as i32) == 2 }
+}
+
+#[test]
+fn media_buttons_send_distinct_keys_and_read_sends_nothing() {
+    use crate::cloudmusic::Control::*;
+    assert_eq!(transport_key(Previous), Some(VK_MEDIA_PREV_TRACK));
+    assert_eq!(transport_key(Next), Some(VK_MEDIA_NEXT_TRACK));
+    assert_eq!(transport_key(Toggle), Some(VK_MEDIA_PLAY_PAUSE));
+    assert_eq!(transport_key(Read), None);
+}
+
 pub fn paste() {
     unsafe {
         SendInput(&[press(VK_CONTROL, false), press(VK_V, false), press(VK_V, true), press(VK_CONTROL, true)], size_of::<INPUT>() as i32);
@@ -543,6 +582,12 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     STATE.with_borrow(|(_, post)| post.iter().for_each(|p| p(Key::Language)));
                 }
                 let probe = STATE.with_borrow_mut(|(m, post)| {
+                    if down && !m.win && matches!(v, VK_LWIN | VK_RWIN) {
+                        on.their_start |= crate::wins::native_start_focused();
+                        GAME_SEARCH.store(0, Relaxed);
+                    } else if down && game_search_shortcut(on.win_only, m.win || h.win, m.shift || h.shift, v) {
+                        GAME_SEARCH.store(GetTickCount64(), Relaxed);
+                    }
                     m.agree(vk, h, k.time);
                     if on.switching && !m.alt && !h.alt {
                         // Alt was released where we could not see it.
@@ -690,6 +735,28 @@ mod tests {
             assert!(run(&mut Machine::default(), &ALL, keys).iter().all(|v| *v == Verdict::default()));
         }
     }
+    #[test]
+    fn releasing_native_start_after_a_focus_change_never_opens_ours() {
+        for v in [VK_LWIN.0, VK_RWIN.0] {
+            for on in [On { win: false, win_only: false, ..ALL }, On { their_start: true, ..ALL }] {
+                let mut m = Machine::default();
+                assert_eq!(m.step(v, true, &on, 10, false), Verdict::default());
+                assert_eq!(m.step(v, false, &ALL, 100, false), Verdict::default());
+                assert_eq!(run(&mut m, &ALL, &[(v, true), (v, false)])[1].key, Some(Key::Win));
+            }
+        }
+    }
+    #[test]
+    fn search_shortcuts_in_game_are_distinct_from_start_and_snip() {
+        for v in [VK_S, VK_Q] {
+            assert!(game_search_shortcut(true, true, false, v));
+            assert!(!game_search_shortcut(true, false, false, v));
+            assert!(!game_search_shortcut(true, true, true, v));
+        }
+        assert!(!game_search_shortcut(true, true, false, VK_LWIN));
+        assert!(!game_search_shortcut(false, true, false, VK_S));
+    }
+
     #[test]
     fn game_mode_keeps_win_combinations_native() {
         let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, ..ALL };

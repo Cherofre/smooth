@@ -108,7 +108,7 @@ pub fn place_of(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect>
         What::Note => p.from,
         What::Menu(_) => layout::at(st, ctx, p.from.x, p.from.y, s),
         // Magnified apps reach above the bar.
-        What::Tip(_) => layout::above(st, ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
+        What::Tip(_) | What::WheelVolume => layout::above(st, ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
         w if floats(st, w) => layout::popover(st, ctx, p.from, s),
         _ => layout::above(st, ctx, p.from, s, 10.0),
     }
@@ -183,6 +183,9 @@ pub struct Shown {
     pub panel: Option<Panel>,
     pub menu: Option<Panel>,
     pub tip: Option<Panel>,
+    // Local wheel feedback is never part of the bar layout or a reason to reveal it.
+    pub wheel: Option<(isize, Rect)>,
+    pub music: Option<(isize, Rect)>,
     /// The colour preview outlives hover and the bar itself.
     pub picker: Option<Panel>,
     /// An island that is being dragged: on which screen, and where its middle is. On the others it only changes places.
@@ -198,6 +201,7 @@ pub enum Slot {
     Sheet,
     Pop,
     Bar(Island),
+    Music,
 }
 
 /// How often to ask again for the same strip. Explorer may have its reasons, and asking moves maximised windows.
@@ -246,6 +250,7 @@ pub struct Overlay {
     pub bar: Vec<(Island, Surface)>,
     /// What takes each of them over the edge and back.
     carriers: Vec<(Island, Carrier)>,
+    music: Option<Surface>,
     pop: Option<Surface>,
     sheet: Option<Surface>,
     menu: Option<Surface>,
@@ -278,6 +283,7 @@ pub struct Overlay {
     hide_at: Option<Instant>,
     /// The showing window is gone from the screen.
     out: bool,
+    deferred: u32,
 }
 
 impl Overlay {
@@ -338,6 +344,7 @@ impl Overlay {
             strip_tries: 0,
             bar: vec![],
             carriers: vec![],
+            music: None,
             pop: None,
             sheet: None,
             menu: None,
@@ -359,6 +366,7 @@ impl Overlay {
             guest: 0,
             hide_at: None,
             out: false,
+            deferred: 0,
         };
         if !covered {
             win::visible(show, true);
@@ -435,7 +443,7 @@ impl Overlay {
         self.feel(st)?;
         let mut done = Ok(());
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.music, &mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             // As in `refresh`, one that fails does not keep the others from it.
             done = done.and(s.redo(&cx, &self.style));
         }
@@ -579,9 +587,47 @@ impl Overlay {
 
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
+        // Moving within a screen changes only the player's transform and its click region.
+        let music = shown.music.filter(|(id, _)| *id == self.m.id);
+        if dirty == views::topic::POSITION && self.music.is_some() == music.is_some() {
+            if let Some((_, r)) = music {
+                self.with(st, motion, Slot::Music, |cx, s| s.update(cx, &What::FloatingMusic, r, dirty, None)).transpose()?;
+                self.mask(st);
+            }
+            return Ok(());
+        }
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
-        let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
+        let wheel = shown.wheel.filter(|(id, _)| *id == self.m.id && self.side == Side::Here).map(|(monitor, from)| Panel { monitor, from, what: What::WheelVolume });
+        let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or(wheel).or_else(|| mine(&shown.tip)));
+        // After the last hide animation, coalesce data-only paints on this monitor.
+        // Keep masks, shell events, notifications and opening/closing panels live.
+        if self.side == Side::Gone
+            && self.out
+            && self.note.is_none()
+            && self.card(st).is_none()
+            && shown.music.is_none()
+            && !self.bar.is_empty()
+            && (dirty & (views::topic::VIEW | views::topic::WALL)) == 0
+            && panel.is_none()
+            && menu.is_none()
+            && tip.is_none()
+            && shown.cargo.is_none()
+            && shown.held.is_none()
+            && self.music.is_none()
+            && self.pop.is_none()
+            && self.sheet.is_none()
+            && self.menu.is_none()
+            && self.tip.is_none()
+            && self.cargo.is_none()
+        {
+            self.deferred |= dirty;
+            return Ok(());
+        }
+        if self.deferred != 0 {
+            self.unseen = true;
+        }
+        let dirty = dirty | std::mem::take(&mut self.deferred);
         let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)) });
         // On a screen where its island is left out, a panel floats.
         let owner = |w: &What| grows_from(st, w).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
@@ -723,6 +769,23 @@ impl Overlay {
             self.carry(st, motion, None, |i| self.side.shows(i).then_some(true));
         }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+
+        // Below every panel, including a Home panel that grows out of the bar.
+        // The input region and the visual must follow the pointer without a spring.
+        match (self.music.as_mut(), music) {
+            (Some(s), Some((_, r))) => s.update(&cx, &What::FloatingMusic, r, dirty, None)?,
+            (None, Some((_, r))) => {
+                let s = Surface::new(&cx, &self.style, size, &What::FloatingMusic, r, (0.5, 0.5))?;
+                self.bars.Children()?.InsertAtBottom(&s.glass.root)?;
+                s.glass.show()?;
+                self.music = Some(s);
+            }
+            (Some(s), None) => {
+                self.bars.Children()?.Remove(&s.glass.root)?;
+                self.music = None;
+            }
+            (None, None) => {}
+        }
 
         // What floats: at most one popover, one sheet, one menu, one tooltip.
         let floating =
@@ -1028,7 +1091,7 @@ impl Overlay {
             let r = px(r, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
+        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.music, &self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * k) as i32));
         }
@@ -1072,7 +1135,7 @@ impl Overlay {
                 out.push(Slot::Bar(*i));
             }
         }
-        for (slot, s) in [(Slot::Pop, &mut self.pop), (Slot::Sheet, &mut self.sheet), (Slot::Menu, &mut self.menu), (Slot::Note, &mut self.note)] {
+        for (slot, s) in [(Slot::Music, &mut self.music), (Slot::Pop, &mut self.pop), (Slot::Sheet, &mut self.sheet), (Slot::Menu, &mut self.menu), (Slot::Note, &mut self.note)] {
             if let Some(s) = s {
                 if std::mem::take(&mut s.swapped) {
                     out.push(slot);
@@ -1086,6 +1149,7 @@ impl Overlay {
     }
     pub fn surface(&self, s: Slot) -> Option<&Surface> {
         match s {
+            Slot::Music => self.music.as_ref(),
             Slot::Menu => self.menu.as_ref(),
             Slot::Note => self.note.as_ref(),
             Slot::Sheet => self.sheet.as_ref(),
@@ -1097,6 +1161,7 @@ impl Overlay {
     pub fn with<R>(&mut self, st: &State, motion: Motion, s: Slot, f: impl FnOnce(&Cx, &mut Surface) -> R) -> Option<R> {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let surface = match s {
+            Slot::Music => self.music.as_mut(),
             Slot::Menu => self.menu.as_mut(),
             Slot::Note => self.note.as_mut(),
             Slot::Sheet => self.sheet.as_mut(),
@@ -1135,6 +1200,7 @@ impl Overlay {
         // An open panel covers its neighbours.
         let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
         slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
+        slots.push(Slot::Music);
         slots.into_iter().find_map(|s| {
             let f = self.surface(s)?;
             let below = || {
@@ -1444,7 +1510,7 @@ impl Overlay {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.music, &mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             soon(s.tick(now));
         }
         soon(self.band.as_ref().and_then(|b| b.tick(now).ok().flatten()));

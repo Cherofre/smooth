@@ -13,7 +13,6 @@ use smooth_core::i18n::{comma, pair, plural, span, tr};
 use smooth_core::stash::StashKind;
 use smooth_core::usage::{seats, Plan, Window};
 use smooth_core::{rect, Rect};
-use smooth_platform::media::Cmd;
 use smooth_platform::stats::{Disk, Gpu};
 use smooth_platform::tray::Pace;
 
@@ -409,6 +408,29 @@ pub fn loud(v: f32) -> char {
         _ => g::VOLUME[3],
     }
 }
+// Keep the rail and the value column stable even at 0%, 9% and 100%.
+const WHEEL_PAD: f32 = 11.0;
+const SPEAKER: f32 = 16.0;
+const RAIL: f32 = 52.0;
+pub fn wheel_size(sh: &Shared) -> (f32, f32) {
+    let value = sh.measure(&percent(1.0), 13.0, 600, None).0.ceil() + 2.0;
+    (2.0 * WHEEL_PAD + SPEAKER + 8.0 + RAIL + 6.0 + value, 34.0)
+}
+pub fn wheel_volume(ui: &mut Ui) {
+    let (s, c) = (&ui.st.sound, ui.c);
+    let volume = if s.muted { 0.0 } else { s.volume.clamp(0.0, 1.0) };
+    let mut row = ui.p.area().inset(WHEEL_PAD, 0.0);
+    ui.p.icon(volume_glyph(ui.st), row.cut_left(SPEAKER), 14.0, c.text);
+    row.cut_left(8.0);
+    let track = row.cut_left(RAIL).center(RAIL, 4.0);
+    ui.p.fill(track, 2.0, c.track);
+    if volume > 0.0 {
+        ui.p.fill(rect(track.x, track.y, (RAIL * volume).max(4.0), track.h), 2.0, c.accent);
+    }
+    row.cut_left(6.0);
+    ui.right(&percent(volume), row, 13.0, 600, c.text);
+}
+
 pub fn battery_glyph(b: &smooth_platform::power::Battery) -> char {
     let i = (b.percent as usize + 5) / 10;
     if b.plugged {
@@ -1192,7 +1214,11 @@ fn song(ui: &mut Ui, st: &State, t: &smooth_platform::media::Track, r: Rect) {
         ui.p.text(&t.title, title, style);
     }
     if let Some(a) = artist {
-        ui.text(&t.artist, a, 11.5, 400, c.dim);
+        if st.music_clicks.pending.is_some() {
+            ui.text(st.music_clicks.label(), a, 11.5, 500, c.accent);
+        } else {
+            ui.text(&t.artist, a, 11.5, 400, c.dim);
+        }
     }
 }
 
@@ -1325,15 +1351,19 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 step
             };
             let play = if t.playing { (g::PAUSE, tr("Pause")) } else { (g::PLAY, tr("Play")) };
-            let mut all = [(t.can_prev, g::PREV, tr("Previous"), Cmd::Prev), (true, play.0, play.1, Cmd::Toggle), (t.can_next, g::NEXT, tr("Next"), Cmd::Next)];
+            let [prev, toggle, next] = super::home::music_commands(st);
+            let mut all = [(prev, g::PREV, tr("Previous")), (toggle, play.0, play.1), (next, g::NEXT, tr("Next"))];
             if st.rtl {
                 // A song runs from left to right in every language.
                 all.reverse();
             }
-            for (can, glyph, label, cmd) in all {
+            for (command, glyph, label) in all {
                 f.add(step, |ui, r| {
                     let r = r.center(30.0, 30.0);
-                    if can {
+                    if let Some(cmd) = command {
+                        if ui.st.music_clicks.pending == Some(cmd) {
+                            ui.p.circle(r.cx(), r.cy(), 15.0, c.accent.alpha(0.22));
+                        }
                         ui.icon_button(r, glyph, label, Act::Media(cmd));
                     } else {
                         // It keeps its place, so that the others keep theirs.

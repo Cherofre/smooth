@@ -956,3 +956,7 @@ km/h = km/h
 10 s = 10 ثانیه
 20 s = 20 ثانیه
 Auto = خودکار
+Floating music player = پخش‌کنندهٔ موسیقی شناور
+Drag the song title to move it = برای جابه‌جایی، نام آهنگ را بکشید
+Use Smooth Start in full-screen games = استفاده از منوی شروع Smooth در بازی‌های تمام‌صفحه
+When off, Win opens and closes the Windows Start menu = اگر خاموش باشد، کلید Win منوی شروع ویندوز را باز و بسته می‌کند

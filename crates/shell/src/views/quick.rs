@@ -32,12 +32,47 @@ fn every_tray(st: &State) -> Vec<usize> {
 }
 
 fn tray_label(st: &State, i: usize) -> String {
-    let tip = &st.tray[i].tip;
-    if tip.is_empty() {
-        tr("App in the background").to_string()
-    } else {
-        tip.replace(['\r', '\n'], " ")
+    let icon = &st.tray[i];
+    let tip = icon.tip.trim();
+    if !tip.is_empty() {
+        return tip.replace(['\r', '\n'], " ");
     }
+    if let Some(exe) = icon.exe.as_deref().filter(|p| !p.is_empty()) {
+        if let Some(name) = st.names.get(exe).filter(|s| !s.trim().is_empty()) {
+            return name.clone();
+        }
+        let stem = smooth_platform::util::file_stem(exe);
+        if !stem.is_empty() {
+            return stem;
+        }
+    }
+    tr("App in the background").to_string()
+}
+
+#[test]
+fn tray_name_before_the_first_window() {
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "zh-cn", accent: None };
+    let mut st = State::new(Default::default(), look);
+    let exe = r"C:\Tools\TrayOnly.exe";
+    let mut icon = smooth_platform::tray::Icon::default();
+    icon.tip = " \r\n".into();
+    icon.exe = Some(exe.into());
+    st.tray.push(icon);
+    assert!(st.remember_tray_name(exe));
+    assert_eq!(tray_label(&st, 0), "TrayOnly");
+    assert!(!st.remember_tray_name(exe));
+    st.names.insert(exe.into(), "Tray App".into());
+    assert_eq!(tray_label(&st, 0), "Tray App");
+    st.apps.push(smooth_platform::apps::App { target: exe.to_lowercase(), name: "托盘工具".into(), ..Default::default() });
+    st.update_tray_names();
+    assert_eq!(tray_label(&st, 0), "托盘工具");
+    st.tray[0].tip = "在线\n3 条消息".into();
+    assert_eq!(tray_label(&st, 0), "在线 3 条消息");
+    st.tray[0].tip.clear();
+    assert_eq!(tray_label(&st, 0), "托盘工具");
+    st.tray[0].exe = None;
+    assert_eq!(tray_label(&st, 0), tr("App in the background"));
+    assert!(st.wins.is_empty());
 }
 
 pub(super) fn toggle_pin(key: String) -> Act {
@@ -54,7 +89,14 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
         // It hangs on the pointer, and this is where it would go.
         ui.p.fill(q.center(26.0, 26.0), 9.0, ui.c.track);
     } else {
-        ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
+        let dim = ui.st.tray[i].dim || (ui.st.tray_dim && ui.st.tray_alerts.get(&key).is_some_and(|end| *end > std::time::Instant::now()));
+        let name = format!("tray:{i}");
+        let image = q.center(16.0, 16.0);
+        if let Some(b) = ui.st.icon(&name) {
+            ui.p.image_fit(&b, image, if dim { 0.23 } else { 1.0 });
+        } else {
+            ui.picture(&IconRef::File(name), image);
+        }
     }
     let s = ui.spot(q, &tip, 11.0, Act::Tray(i));
     s.alt = Act::TrayMenu(i);

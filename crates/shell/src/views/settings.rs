@@ -435,6 +435,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
         ],
         Page::Home => &[
             "home.media",
+            "home.floating_music",
             "home.timer",
             "home.stash",
             "home.todo",
@@ -479,7 +480,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "alerts.shots",
             "alerts.downloads",
         ],
-        Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
+        Page::Keys => &["general.win_key", "games.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
         Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
@@ -985,6 +986,9 @@ fn home(l: &mut List) {
     let cfg = &st.cfg;
     l.section(tr("What the pill opens"));
     l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
+    if cfg.home.media {
+        l.toggle(tr("Floating music player"), tr("Drag the song title to move it"), cfg.home.floating_music, |c| c.home.floating_music ^= true);
+    }
     l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
     l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
     l.toggle(tr("To do"), "", cfg.home.todo, |c| c.home.todo ^= true);
@@ -1155,6 +1159,7 @@ fn keys(l: &mut List) {
     let cfg = &st.cfg;
     l.section(tr("Taken over from Windows"));
     l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X"), cfg.general.win_key, |c| c.general.win_key ^= true);
+    l.toggle(tr("Use Smooth Start in full-screen games"), tr("When off, Win opens and closes the Windows Start menu"), cfg.games.win_key, |c| c.games.win_key ^= true);
     l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del or Ctrl+W closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
     if cfg.general.alt_tab {
         l.toggle(tr("Alt and the key above Tab"), tr("Goes through the windows of the app in front"), cfg.switcher.same_app, |c| c.switcher.same_app ^= true);
@@ -1438,6 +1443,7 @@ mod tests {
             "general.name",
             "general.welcomed",
             "games.exes",
+            "home.music_position",
             "bar.pins",
             "bar.start_pins",
             "bar.hidden_apps",

@@ -564,6 +564,8 @@ Windows of these apps stay out of the bar and Alt+Tab, as in Windows. Switch on 
 Asks to be left out = Gösterilmemeyi istiyor
 Lets clicks through = Tıklamaları geçirir
 What the pill opens = Kapsülde açılacaklar
+Floating music player = Kayan müzik çalar
+Drag the song title to move it = Taşımak için şarkı adını sürükleyin
 Music = Müzik
 Timer and focus = Zamanlayıcı ve odaklanma
 Remembers what you copied = Kopyaladıklarınızı saklar
@@ -641,6 +643,8 @@ Ignore when it flashes = Yanıp sönmesini yok say
 Keep {} quiet = {} bildirimlerini sustur
 Wants your attention = Dikkatinizi istiyor
 Taken over from Windows = Windows’tan devralınanlar
+Use Smooth Start in full-screen games = Tam ekran oyunlarda Smooth Başlat menüsü
+When off, Win opens and closes the Windows Start menu = Kapalıyken Win, Windows Başlat menüsünü açar ve kapatır
 Windows key = Windows tuşu
 Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X = Başlat, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X
 System tools = Sistem araçları

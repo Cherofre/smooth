@@ -559,6 +559,8 @@ Windows of these apps stay out of the bar and Alt+Tab, as in Windows. Switch on 
 Asks to be left out = Prosi o pominięcie
 Lets clicks through = Przepuszcza kliknięcia
 What the pill opens = Co otwiera pigułka
+Floating music player = Pływający odtwarzacz muzyki
+Drag the song title to move it = Przeciągnij tytuł utworu, aby go przesunąć
 Music = Muzyka
 Timer and focus = Minutnik i skupienie
 Remembers what you copied = Pamięta, co kopiujesz
@@ -636,6 +638,8 @@ Ignore when it flashes = Ignoruj miganie
 Keep {} quiet = Wycisz {}
 Wants your attention = Chce zwrócić twoją uwagę
 Taken over from Windows = Przejęte od Windows
+Use Smooth Start in full-screen games = Menu Start Smooth w grach pełnoekranowych
+When off, Win opens and closes the Windows Start menu = Po wyłączeniu Win otwiera i zamyka menu Start systemu Windows
 Windows key = Klawisz Windows
 Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X = Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X
 System tools = Narzędzia systemowe

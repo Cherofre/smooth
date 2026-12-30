@@ -952,3 +952,7 @@ km/h = км/сағ
 20 s = 20 с
 Auto = Авто
 Every app = Әр қолданба
+Floating music player = Қалқымалы музыка ойнатқышы
+Drag the song title to move it = Жылжыту үшін ән атауын сүйреңіз
+Use Smooth Start in full-screen games = Толық экранды ойындарда Smooth Бастау мәзірін пайдалану
+When off, Win opens and closes the Windows Start menu = Өшірулі кезде Win пернесі Windows Бастау мәзірін ашып, жабады

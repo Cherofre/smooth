@@ -69,6 +69,8 @@ pub enum Tick {
     Windows,
     /// Is anything covering a screen?
     Look,
+    /// Stop waiting for the native flyout to return focus to the game.
+    GameStart,
     Cover,
     /// The room for windows has changed.
     Rooms,
@@ -83,6 +85,12 @@ pub enum Tick {
     Lyrics,
     /// A shortcut has rested over another shortcut.
     StartGroup,
+    TrayAlign,
+    TrayBlink,
+    TrayCheck,
+    WheelTip,
+    Cloud,
+    Skip,
     /// The pointer left a preview.
     Unhover,
     /// Nothing has come of what was started.
@@ -106,6 +114,7 @@ pub enum Tick {
     Hold,
     /// Is the window on the pointer still wanted there?
     Haul,
+    MusicDrag,
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
@@ -225,7 +234,7 @@ struct Devices {
 
 pub struct Services {
     pub audio: Sender<audio::Cmd>,
-    pub media: Sender<media::Cmd>,
+    pub media: media::Remote,
     pub net: Sender<net::Cmd>,
     /// While something needs them.
     pub notes: Option<Sender<notify::Cmd>>,
@@ -276,6 +285,7 @@ pub struct App {
     microphones: bool,
     /// What the network thread keeps an eye on.
     watched: net::Watch,
+    wecom: crate::wecom::Signals,
     timers: Vec<(Tick, Instant)>,
     /// What to show if no other song follows.
     next_track: Option<media::Track>,
@@ -341,6 +351,12 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    /// Keyboard policy is independent of whether the bar steps aside.
+    game_foreground: bool,
+    /// The game and screen to return to if Windows receives Win before our hook does.
+    game_target: Option<(isize, isize)>,
+    /// Original game and native flyout while Windows animates the latter away.
+    pending_start: Option<(isize, isize)>,
     pub game: bool,
     /// Windows is in Xbox mode, which has no place for a taskbar.
     xbox: bool,
@@ -457,7 +473,7 @@ impl App {
         media::quiet(&st.cfg.pill.quiet);
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
-            media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
+            media: media::start(link.post(Msg::Track), link.post(Msg::Players), link.post(Msg::Cloud)),
             net: net::start(link.post(Msg::Net), link.post(|()| Msg::Device)),
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
             badges: st.cfg.bar.badges.then(|| badges::start(link.post(Msg::Numbers))),
@@ -488,6 +504,7 @@ impl App {
             switched: 0,
             microphones: false,
             watched: Default::default(),
+            wecom: Default::default(),
             timers: vec![],
             next_track: None,
             unsaved: Unsaved::default(),
@@ -527,6 +544,9 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
+            game_foreground: false,
+            game_target: None,
+            pending_start: None,
             game: false,
             xbox: false,
             explorer: taskbar::main_bar(),
@@ -791,6 +811,19 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
+        // Only animate visible tray icons. Expired signals are pruned on the next redraw.
+        let tray_open = self.tray_in_panel();
+        let pins = &self.st.cfg.bar.tray_pins;
+        let now = Instant::now();
+        self.st.tray_alerts.retain(|_, until| *until > now);
+        if self.st.tray_alerts.keys().any(|key| tray_open || (pins.contains(key) && self.screens.iter().any(|s| s.side.shows(Island::Tray)))) {
+            if !self.waiting(Tick::TrayBlink) {
+                self.after(Tick::TrayBlink, 420);
+            }
+        } else {
+            self.cancel(Tick::TrayBlink);
+            self.st.tray_dim = false;
+        }
         if let Some(ms) = measure_every(self.shows(Island::meter), widget.is_some_and(Island::meter), self.game, self.looks) {
             if !self.waiting(Tick::Stats) {
                 self.after(Tick::Stats, ms);
@@ -982,6 +1015,32 @@ impl App {
             }
             Tick::Level => self.level(),
             Tick::Rested => crate::uia::publish(self),
+            Tick::Skip => {
+                let Some(cmd) = self.st.music_clicks.pending else { return };
+                if let media::Cmd::Cloud(target, _) = cmd {
+                    if self.st.cloud == Some(target) && wins::pid(util::hwnd(target.hwnd)) == target.pid && self.st.check_song(target, wins::title(target.hwnd)) {
+                        self.dirty |= topic::MEDIA | topic::APPS;
+                        self.after(Tick::Cloud, 350);
+                        return;
+                    }
+                }
+                let left = self.st.music_clicks.remaining(Instant::now());
+                if left.is_zero() {
+                    self.st.music_clicks.pending = None;
+                    self.dirty |= topic::MEDIA;
+                    if self.st.cloud.is_some() {
+                        self.after(Tick::Windows, 0);
+                    }
+                } else {
+                    let step = if left > Duration::from_secs(3) { 90 } else { 220 };
+                    self.after(Tick::Skip, step.min(left.as_millis() as u64 + 1));
+                }
+            }
+            Tick::Cloud => {
+                if let Some(target) = self.st.cloud {
+                    let _ = self.to.media.send(media::Cmd::Cloud(target, os::cloudmusic::Control::Read));
+                }
+            }
             Tick::Windows => {
                 self.windows();
                 self.look_around();
@@ -995,6 +1054,8 @@ impl App {
                 }
             }
             Tick::Haul => self.haul(),
+            Tick::MusicDrag => self.follow_music(),
+            Tick::GameStart => self.pending_start = None,
             Tick::Look => {
                 // Win+Shift+Arrow moves a window to another screen without a word.
                 let own = self.screens.len() > 1 && self.st.cfg.bar.apps_on != AppsOn::Everywhere;
@@ -1023,6 +1084,23 @@ impl App {
                 if let Some((monitor, width)) = self.over_music() {
                     self.st.keys = Some(Keys { monitor, width, hold: false });
                     self.dirty |= topic::PILL;
+                }
+            }
+            Tick::TrayAlign => self.tray_hover.check_position(),
+            Tick::TrayBlink => {
+                self.st.tray_dim = !self.st.tray_dim;
+                self.dirty |= topic::TRAY;
+            }
+            Tick::TrayCheck => {
+                // A slower client may have opened its own preview after the tooltip appeared.
+                if self.shown.tip.is_some() && self.tray_hover.popup_visible() {
+                    self.shown.tip = None;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Tick::WheelTip => {
+                if self.shown.wheel.take().is_some() {
+                    self.dirty |= topic::VIEW;
                 }
             }
             Tick::Unhover => {
@@ -1342,6 +1420,15 @@ impl App {
             return;
         }
         if code == FLASH {
+            if h != self.st.active {
+                let path = self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).or_else(|| util::process_path(wins::pid(util::hwnd(h))));
+                if let Some(path) = path {
+                    self.flash_tray(&path);
+                    if crate::wecom::client(&path) && (self.st.cfg.home.notifications || self.st.cfg.alerts.in_pill) {
+                        self.wecom_alert(path);
+                    }
+                }
+            }
             if h != self.st.active && self.st.attention.insert(h) {
                 self.dirty |= topic::APPS;
                 if let Some(id) = self.st.owner.get(&h).cloned() {
@@ -1357,7 +1444,8 @@ impl App {
             let full = wins::fullscreen(wins::foreground());
             for s in self.screens.iter().filter(|s| full != Some(s.m.id)) {
                 // A tray app's own popup must be free to appear over Quick settings.
-                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                let hovering = self.tray_hover.active() && self.hover.is_some_and(|(w, _, _)| w == s.input);
+                if !hovering && self.tray_menu.as_ref().is_none_or(|menu| menu.input != s.input) {
                     s.raise();
                 }
             }
@@ -1530,6 +1618,17 @@ impl App {
             if let Some(id) = self.st.owner.get(&h) {
                 self.st.blinking.remove(id);
             }
+            if let Some(w) = self.st.wins.iter().find(|w| w.hwnd == h) {
+                for i in self.st.tray.iter().filter(|i| i.exe.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&w.exe))) {
+                    if self.st.tray_alerts.remove(&i.pin_key).is_some() {
+                        self.dirty |= topic::TRAY;
+                    }
+                }
+            }
+            if self.st.wins.iter().any(|w| w.hwnd == h && crate::wecom::client(&w.exe)) {
+                self.wecom = Default::default();
+                self.clear_wecom();
+            }
             self.dirty |= topic::APPS;
         }
         // The time goes to the browser, not to a profile that may be gone tomorrow.
@@ -1547,14 +1646,23 @@ impl App {
             None => st.cover = None,
         }
         // Whoever points at the pill sees the song, and it is not to jump under the pointer.
-        if let Some(d) = st.song_news(t.as_ref()).filter(|_| st.keys.is_none()) {
+        if let Some(d) = st.song_news(t.as_ref()).filter(|_| st.keys.is_none() && !st.floating_music()) {
             st.song_until = Some(Instant::now() + d);
             for s in &self.screens {
                 s.land(Island::Pill, self.motion);
             }
         }
         st.silent = t.as_ref().filter(|t| !t.playing).map(|_| st.silent.unwrap_or_else(Instant::now));
+        fn identity(t: &media::Track) -> (&str, &str, &str, bool) {
+            (&t.app, &t.title, &t.artist, t.sources == 0)
+        }
+        if st.track.as_ref().map(identity) != t.as_ref().map(identity) {
+            st.music_clicks.pending = None;
+        }
         st.track = t;
+        if st.refresh_caption() {
+            self.after(Tick::Cloud, 250);
+        }
         self.dirty |= topic::MEDIA;
         self.lyrics();
         if self.st.track.is_none() && self.panel() == Some(&What::Player) {
@@ -1566,8 +1674,39 @@ impl App {
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
+            Msg::Cloud(r) => {
+                use os::cloudmusic::Control;
+                if st.cloud != Some(r.target) || (r.key == Control::Read && st.music_clicks.outdated(r.sent)) {
+                    return;
+                }
+                let Some(t) = st.track.as_mut().filter(|t| t.sources == 0) else { return };
+                if r.failed {
+                    if r.key == Control::Toggle {
+                        t.playing = !t.playing;
+                    } else {
+                        st.music_clicks.pending = None;
+                    }
+                    self.dirty |= topic::MEDIA;
+                    self.say("网易云音乐", tr("That did not work"));
+                    self.after(Tick::Windows, 100);
+                    return;
+                }
+                if let Some(playing) = r.playing {
+                    if t.playing != playing {
+                        t.playing = playing;
+                        self.dirty |= topic::MEDIA;
+                    }
+                }
+                if r.key != Control::Read {
+                    self.later(Tick::Cloud, 1800);
+                }
+            }
             Msg::Players(players) => {
                 st.players = players;
+                if st.refresh_caption() {
+                    self.dirty |= topic::MEDIA;
+                    self.after(Tick::Cloud, 250);
+                }
                 self.dirty |= topic::PLAYERS;
             }
             Msg::Track(t) => {
@@ -1679,12 +1818,23 @@ impl App {
             }
             Msg::NotSaved(p) => self.not_saved(&p),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
-            Msg::Windows(wins::Change::Foreground) => {
+            Msg::Windows(wins::Change::Foreground { start }) => {
                 self.tray_foreground(false);
-                self.replace_start();
                 self.look_at_keyboard();
-                if self.game {
+                if !self.game_foreground {
+                    self.replace_start();
+                } else if self.pending_start.is_some() {
+                    self.finish_game_start();
+                } else if let Some(native) = start {
+                    self.start_from_game(native);
+                } else if self.panel() == Some(&What::Start) && self.game_target.is_some_and(|(game, _)| self.before == game && wins::foreground() == game) {
+                    // A failed focus request does not produce WA_INACTIVE.
+                    self.close(false);
+                }
+                if self.game_foreground {
                     self.after(Tick::Windows, 40);
+                } else if self.st.cfg.games.win_key {
+                    self.after(Tick::Look, 0);
                 }
             }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
@@ -1699,6 +1849,18 @@ impl App {
                 self.bubble.0 = h;
                 if self.bubble.1.window(Instant::now()) {
                     self.instead_of_bubble();
+                }
+            }
+            Msg::Windows(wins::Change::WeComPreview(window)) => {
+                if self.tray_hover.align_wecom(window) {
+                    self.cancel(Tick::Tip);
+                    self.shown.tip = None;
+                    self.dirty |= topic::VIEW;
+                    // Some clients finish positioning in the frame after SHOW.
+                    self.later(Tick::TrayAlign, 70);
+                    if let Some(exe) = self.st.tray.iter().filter_map(|i| i.exe.clone()).find(|p| crate::wecom::client(p)) {
+                        self.flash_tray(&exe);
+                    }
                 }
             }
             Msg::Windows(wins::Change::Taskbar) => {
@@ -1779,6 +1941,8 @@ impl App {
                     self.dirty |= topic::ICONS;
                 }
                 st.apps = v;
+                st.update_tray_names();
+                self.dirty |= topic::TRAY;
                 self.mend_pins();
                 self.windows();
                 self.refresh_search();
@@ -1819,6 +1983,11 @@ impl App {
                 self.windows();
             }
             Msg::Name(exe, name) => {
+                if st.tray.iter().any(|i| i.exe.as_deref() == Some(exe.as_str())) {
+                    self.dirty |= topic::TRAY;
+                }
+                // A file lookup may finish after the localized Start menu name arrived.
+                let name = st.installed_name(&exe).map(str::to_owned).unwrap_or(name);
                 st.names.insert(exe, name);
                 self.dirty |= topic::APPS | topic::STATS;
             }
@@ -2016,7 +2185,7 @@ impl App {
         if (crate::icons::LIGHT.swap(!dark, Relaxed) == dark) | (crate::icons::ROUND.swap(round, Relaxed) != round) {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
         }
-        self.tray_pictures();
+        self.tray_pictures(&[]);
     }
     /// Without transparency in Windows there is nothing to blur, and a contrast theme wants a plain background.
     fn solid(&self) -> bool {
@@ -2112,6 +2281,7 @@ impl App {
         self.after(Tick::Display, 2000);
     }
     pub fn start_over(&mut self) {
+        self.tray_hover.end();
         self.end_peek();
         (self.shown, self.hover, self.edge, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None, None);
         self.st.keys = None;
@@ -2245,22 +2415,22 @@ impl App {
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
         let on = !self.run.trial && !self.game;
-        let win_only = !self.run.trial && self.game && g.win_key;
+        let (win, win_only) = win_shortcuts(&self.st.cfg, self.game_foreground, self.run.trial);
         keys::WIN_ONLY.store(win_only, Relaxed);
-        keys::WIN.store(on && g.win_key, Relaxed);
-        keys::THEIR_START.store(self.st.cfg.search.windows_start, Relaxed);
+        keys::WIN.store(win, Relaxed);
+        keys::THEIR_START.store(!self.game_foreground && self.st.cfg.search.windows_start, Relaxed);
         let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::SAME_APP.store(alt_tab && self.st.cfg.switcher.same_app, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
-        let clips = g.clips_key && self.st.cfg.feeds.clipboard;
+        let clips = !self.game_foreground && g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
         keys::SEARCH.store(g.search_key, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
         let locks = self.st.cfg.pill.changes;
         keys::LOCKS.store(on && locks, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks) {
+        if win || win_only || alt_tab || on && (g.media_keys || clips || locks) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2443,6 +2613,10 @@ impl App {
                 self.unlist(h);
             }
         }
+        if self.st.refresh_caption() {
+            self.dirty |= topic::MEDIA;
+            self.after(Tick::Cloud, 350);
+        }
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
@@ -2465,11 +2639,57 @@ impl App {
         }
     }
 
+    /// A full-screen game may keep the keyboard hook from seeing the first Win press.
+    /// When native Start takes focus, open Smooth once and let the focus change dismiss it.
+    fn start_from_game(&mut self, native: isize) {
+        let Some((game, monitor)) = self.game_target else { return };
+        if !handoff_start(self.run, self.st.cfg.games.win_key, self.game_foreground, native, wins::foreground()) || !wins::exists(game) || self.screen(monitor).is_none() {
+            return;
+        }
+        // Opening underneath Search leaves both menus visible. Wait for Windows
+        // to finish dismissing its own flyout before showing anything.
+        if wins::dismiss_game_start(native) {
+            self.pending_start = Some((game, native));
+            self.later(Tick::GameStart, 800);
+        }
+    }
+
+    fn finish_game_start(&mut self) {
+        let Some((game, native)) = self.pending_start else { return };
+        let front = wins::foreground();
+        if front == native || front == 0 {
+            return;
+        }
+        self.pending_start = None;
+        self.cancel(Tick::GameStart);
+        let Some((target, monitor)) = self.game_target else { return };
+        // A switch to another application cancels the request.
+        if target != game || !handoff_start(self.run, self.st.cfg.games.win_key, self.game_foreground, game, front) || self.screen(monitor).is_none() {
+            return;
+        }
+        self.open(What::Start, Some(monitor), None);
+        self.before = game;
+        let Some(s) = self.screen(monitor) else { return };
+        if wins::foreground() == game {
+            unsafe { SwitchToThisWindow(util::hwnd(s.input), true) };
+            if wins::foreground() == s.input {
+                win::release_cursor();
+            }
+        }
+    }
+
+    pub fn game_start_active(&self) -> bool {
+        self.game_foreground
+    }
+    pub fn game_start_monitor(&self) -> Option<isize> {
+        self.game_target.map(|(_, monitor)| monitor).filter(|_| self.game_foreground && self.st.cfg.games.win_key)
+    }
+
     /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
         // Start takes focus from the game. Keep checking the window it will return to.
-        let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
+        let front = if self.game_foreground && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
         let mut covered: Vec<isize> = vec![];
         let behind = wins::behind_desktop();
         let scaled = wins::scaled();
@@ -2501,8 +2721,18 @@ impl App {
             let large = || wins::fullscreen(front).is_some() || scaled.contains(&wins::monitor_of(front));
             self.xbox || known && large() || wins::game_running()
         };
-        let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
-        let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
+        let front_is_shell_overlay = self.game_foreground && !front_is_game && wins::shell_overlay(front);
+        let in_game = game_foreground(self.game_foreground, !covered.is_empty(), front_is_game, front_is_shell_overlay);
+        if !in_game {
+            self.game_target = None;
+            self.pending_start = None;
+        } else if front_is_game {
+            if let Some(monitor) = wins::fullscreen(front) {
+                self.game_target = Some((front, monitor));
+            }
+        }
+        let keys_changed = std::mem::replace(&mut self.game_foreground, in_game) != in_game;
+        let game = self.st.cfg.games.step_aside && in_game;
         let changed = game != self.game;
         if changed {
             self.game = game;
@@ -2513,6 +2743,8 @@ impl App {
                 self.take_over();
             }
             self.dirty |= topic::CLOCK;
+        } else if keys_changed {
+            self.take_keys();
         }
         for s in &mut self.screens {
             let there = matches!(s.edge, Edge::Top | Edge::Right) && self.st.hide_on(s.m.id) != Hide::Never;
@@ -2539,8 +2771,28 @@ impl App {
         }
         self.aside();
     }
+    fn floating_music(&self) -> Option<(isize, Rect)> {
+        if !self.st.floating_music() || self.game {
+            return None;
+        }
+        let position = match &self.grab {
+            crate::input::Grab::Music { preview: Some(p), .. } => Some(p),
+            _ => self.st.cfg.home.music_position.as_ref(),
+        };
+        let screen = position.and_then(|p| self.screens.iter().find(|s| s.m.name == p.monitor)).or_else(|| self.screens.first())?;
+        if self.covered.contains(&screen.m.id) {
+            return None;
+        }
+        Some((screen.m.id, crate::layout::floating(screen.ctx, &self.st, crate::views::home::PLAYER_SIZE, position)))
+    }
+
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        let music = self.floating_music();
+        if self.shown.music != music {
+            self.shown.music = music;
+            self.dirty |= topic::POSITION;
+        }
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = if self.game { taken(&self.covered, id) } else { self.covered.contains(&id) };
@@ -2568,11 +2820,19 @@ impl App {
                 away,
                 revealed: self.revealed == Some(id),
                 used: called || panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || s.card(&self.st).is_some() || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
+                middle: panel == Some(true) || cargo || music.is_some_and(|(m, _)| m == id) || s.card(&self.st).is_some() || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(id, full),
             });
             if s.side != side {
                 let from = self.along(&self.screens[n]);
+                if side != Side::Here && self.shown.wheel.is_some_and(|(m, _)| m == id) {
+                    self.shown.wheel = None;
+                    self.cancel(Tick::WheelTip);
+                    self.dirty |= topic::VIEW;
+                }
+                if side != Side::Here && self.hover.is_some_and(|(w, slot, _)| w == self.screens[n].input && slot == Slot::Bar(Island::Tray)) {
+                    self.tray_hover.end();
+                }
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
             }
@@ -2740,9 +3000,11 @@ impl App {
                     // The click that opened it brought us forward already.
                     self.before = self.st.active;
                 }
-                if switcher && wins::foreground() == h {
+                if (switcher || self.game_foreground && what == What::Start) && wins::foreground() == h {
                     win::release_cursor();
-                    self.switch_cursor = Some(self.pointer());
+                    if switcher {
+                        self.switch_cursor = Some(self.pointer());
+                    }
                 }
             }
         }
@@ -2793,6 +3055,9 @@ impl App {
             }
             What::Clips => self.open_clips(),
             What::Home | What::Calendar => {
+                if self.st.cloud.is_some() {
+                    self.after(Tick::Cloud, 0);
+                }
                 // Without the music card there would be no button to leave them.
                 if !self.st.cfg.home.media && self.st.tab == Tab::Lyrics {
                     self.st.tab = Tab::Stash;
@@ -2849,6 +3114,7 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        self.tray_hover.end();
         self.end_peek();
         if matches!(self.grab, crate::input::Grab::Start { .. }) {
             win::capture(None);
@@ -2932,6 +3198,7 @@ impl App {
         }
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
+        self.tray_hover.end();
         self.clear_tray_menu();
         // What was asked for another menu does not belong into this one.
         jobs::DOCUMENTS.next();
@@ -2986,8 +3253,14 @@ impl App {
         }
         match e {
             notify::Event::Denied => self.st.notes_denied = true,
-            notify::Event::All(v, new) => {
+            notify::Event::All(mut v, new) => {
                 self.st.notes_denied = false;
+                if v.iter().any(|n| new.contains(&n.id) && crate::wecom::native(n)) {
+                    self.wecom.signal(Instant::now());
+                    self.clear_wecom();
+                } else if let Some(n) = self.st.notes.iter().find(|n| crate::wecom::local(n)) {
+                    v.insert(0, n.clone());
+                }
                 self.st.notes = v;
                 if !new.is_empty() {
                     self.banner.told(Instant::now());
@@ -3210,30 +3483,89 @@ impl App {
     }
 
     /// Programs draw them for the taskbar of Windows, sometimes only in black or only in white.
-    fn tray_pictures(&self) {
+    fn tray_pictures(&self, previous: &[tray::Icon]) {
         let mut icons = self.st.icons.borrow_mut();
-        icons.retain(|k, _| !k.starts_with("tray:"));
+        icons.retain(|k, _| k.strip_prefix("tray:").is_none_or(|s| s.parse::<usize>().is_ok_and(|i| i < self.st.tray.len())));
         for (i, t) in self.st.tray.iter().enumerate() {
+            let key = format!("tray:{i}");
+            if previous.get(i).and_then(|o| o.image.as_ref()).zip(t.image.as_ref()).is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b)) && icons.contains_key(&key) {
+                continue;
+            }
             let b = t.image.as_ref().map(|p| {
                 let lit = if self.st.pal.dark { os::image::for_dark(p) } else { os::image::for_light(p) };
                 Bitmap::new(p.w, p.h, lit.map_or_else(|| p.bgra.clone(), |l| l.bgra))
             });
-            icons.insert(format!("tray:{i}"), b);
+            icons.insert(key, b);
         }
     }
+    fn clear_wecom(&mut self) {
+        self.st.notes.retain(|n| !crate::wecom::local(n));
+        if self.st.toast.as_ref().is_some_and(|t| crate::wecom::local(&t.note)) {
+            self.st.toast = None;
+        }
+        self.dirty |= topic::NOTES;
+    }
+
+    fn wecom_alert(&mut self, exe: String) {
+        if !self.wecom.signal(Instant::now()) || self.st.wins.iter().any(|w| w.hwnd == self.st.active && !w.minimized && crate::wecom::client(&w.exe)) {
+            return;
+        }
+        let id = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe)).map_or_else(|| exe.clone(), |a| a.id.clone());
+        if self.st.cfg.alerts.muted.iter().any(|m| m.eq_ignore_ascii_case(&id) || m.eq_ignore_ascii_case(&exe) || crate::wecom::client(m)) {
+            return;
+        }
+        let n = crate::wecom::note(id);
+        if self.st.cfg.home.notifications {
+            self.st.notes.retain(|n| !crate::wecom::local(n));
+            self.st.notes.insert(0, n.clone());
+            self.dirty |= topic::NOTES;
+        }
+        self.toast(n);
+    }
+
+    /// A taskbar attention request can arrive without an animated tray icon.
+    fn flash_tray(&mut self, exe: &str) {
+        if self.motion.reduced || !exe.rsplit(['\\', '/']).next().is_some_and(|s| ["WXWork.exe", "QQ.exe", "Weixin.exe", "WeChat.exe", "TIM.exe"].iter().any(|x| s.eq_ignore_ascii_case(x))) {
+            return;
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        for i in self.st.tray.iter().filter(|i| i.available() && i.exe.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(exe))) {
+            self.st.tray_alerts.insert(i.pin_key.clone(), until);
+            self.dirty |= topic::TRAY;
+        }
+    }
+
     fn tray(&mut self, e: tray::Event) {
         match e {
             tray::Event::Icons(mut v) => {
-                // Without words of its own, an icon goes by the name of its program.
-                for i in v.iter_mut().filter(|i| i.available() && i.tip.trim().is_empty()) {
-                    i.tip = self.st.app_name(&self.app_behind(i));
+                if self.st.cfg.home.notifications || self.st.cfg.alerts.in_pill {
+                    if let Some(path) = self.wecom.tray(&self.st.tray, &v, Instant::now()) {
+                        self.wecom_alert(path);
+                    }
                 }
-                let blank = |i: &tray::Icon| i.image.as_ref().is_some_and(|p| p.bgra.iter().all(|b| *b == 0));
-                let seen = |i: &tray::Icon| self.st.tray.iter().any(|o| (o.hwnd, o.uid) == (i.hwnd, i.uid) && !blank(o));
-                let gone: Vec<_> = v.iter().filter(|i| i.available() && blank(i) && seen(i)).cloned().collect();
-                self.st.tray = v;
+                // Stop the fallback as soon as the client provides its own blank frame.
+                for icon in v.iter().filter(|i| i.dim) {
+                    self.st.tray_alerts.remove(&icon.pin_key);
+                }
+                for icon in v.iter().filter(|i| i.available() && i.tip.trim().is_empty()) {
+                    let Some(exe) = icon.exe.as_deref() else { continue };
+                    if self.st.remember_tray_name(exe) {
+                        jobs::describe(&self.link, exe.to_owned());
+                    }
+                }
+                // Count the owner's blank frame once, then keep its last bitmap for dimming.
+                let mut gone = Vec::new();
+                for icon in v.iter_mut().filter(|i| i.dim) {
+                    if let Some(old) = self.st.tray.iter().find(|o| (o.hwnd, o.uid, &o.pin_key) == (icon.hwnd, icon.uid, &icon.pin_key)) {
+                        if !old.dim && icon.available() {
+                            gone.push(icon.clone());
+                        }
+                        icon.image.clone_from(&old.image);
+                    }
+                }
+                let previous = std::mem::replace(&mut self.st.tray, v);
                 gone.into_iter().for_each(|i| self.blank(i));
-                self.tray_pictures();
+                self.tray_pictures(&previous);
                 self.dirty |= topic::TRAY;
             }
             tray::Event::Badges(all) => {
@@ -3245,6 +3577,11 @@ impl App {
                 self.dirty |= topic::APPS;
             }
             tray::Event::Balloon { hwnd, title, body, icon } => {
+                let exe = self.st.tray.iter().find(|i| i.hwnd == hwnd).and_then(|i| util::process_path(tray::owner_pid(i))).unwrap_or_default();
+                if crate::wecom::client(&exe) {
+                    self.wecom.signal(Instant::now());
+                    self.clear_wecom();
+                }
                 // Its icon may be one from before we started, which nobody told us about.
                 let id = self.st.app_of(util::process_path(tray::window_pid(hwnd)).unwrap_or_default());
                 if !self.st.cfg.alerts.muted.contains(&id) {
@@ -3521,8 +3858,13 @@ impl App {
             let keys = (g.win_key, c.search.windows_start, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, g.search_key);
             (hides, g.replace_taskbar, keys, c.home.notifications, c.bar.reserve_space, c.bar.hide, c.bar.backing)
         };
-        if g(&was) != g(&now) {
+        let takeover = g(&was) != g(&now);
+        if takeover {
             self.take_over();
+        } else if was.games.win_key != now.games.win_key {
+            self.take_keys();
+        }
+        if takeover || was.games != now.games {
             self.look_around();
         } else if was.pill.changes != now.pill.changes {
             self.take_keys();
@@ -3583,6 +3925,10 @@ impl App {
         }
         if Maker::ALL.iter().any(|m| was.alerts.of(*m) != now.alerts.of(*m)) {
             self.after(Tick::Agents, 0);
+        }
+        if was.home.media != now.home.media && self.st.refresh_caption() {
+            self.after(Tick::Cloud, 0);
+            self.dirty |= topic::MEDIA;
         }
         if was.ai != now.ai {
             self.watch_sources();
@@ -3702,6 +4048,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.tray_hover.end();
         self.end_peek();
         wins::let_banner();
         // From now on nobody is told that this copy is running, so another one can take its place.
@@ -3712,7 +4059,6 @@ impl App {
         keys::stop();
         tray::stop();
         smooth_platform::indicator::stop();
-        self.tray_hover.end();
         self.screens.clear();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
@@ -3731,12 +4077,20 @@ impl App {
     }
 }
 
-/// Whether Smooth should step aside for a game.
+/// Desktop Win shortcuts and the standalone Win key in a game are mutually exclusive.
+fn win_shortcuts(cfg: &Config, in_game: bool, trial: bool) -> (bool, bool) {
+    (!trial && !in_game && cfg.general.win_key, !trial && in_game && cfg.games.win_key)
+}
+
+fn handoff_start(run: Run, enabled: bool, in_game: bool, expected: isize, foreground: isize) -> bool {
+    enabled && in_game && !run.trial && !run.hands_off && expected != 0 && expected == foreground
+}
+
 /// While already stepped aside, keep hands off as long as a native Windows shell overlay (Start
 /// menu, Search, Task View) holds foreground focus so a second `Win` press closes the native menu
 /// instead of opening Smooth's bar and Start menu underneath it.
-fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
-    enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
+fn game_foreground(was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
+    covered && front_is_game || was_game && front_is_shell_overlay
 }
 
 /// Does a game have this screen? One that is not seen on any may have them all.
@@ -3808,20 +4162,47 @@ mod tests {
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {
         // Enter game mode when a fullscreen game covers a screen.
-        assert!(step_aside_game(true, false, true, true, false));
+        assert!(game_foreground(false, true, true, false));
         // Native Start opens over a borderless fullscreen game (still covered) -> stay stepped aside.
-        assert!(step_aside_game(true, true, true, false, true));
+        assert!(game_foreground(true, true, false, true));
         // Native Start opens after an exclusive fullscreen game minimizes (not covered) -> stay stepped aside.
-        assert!(step_aside_game(true, true, false, false, true));
+        assert!(game_foreground(true, false, false, true));
         // Focus leaves native Start for the desktop or a regular app -> exit game mode.
-        assert!(!step_aside_game(true, true, false, false, false));
-        assert!(!step_aside_game(true, true, true, false, false));
+        assert!(!game_foreground(true, false, false, false));
+        assert!(!game_foreground(true, true, false, false));
         // Native Start opened outside a game (or over a non-game fullscreen video) -> never enter game mode.
-        assert!(!step_aside_game(true, false, false, false, true));
-        assert!(!step_aside_game(true, false, true, false, true));
-        // Disabling the setting exits game mode immediately even while native Start is open.
-        assert!(!step_aside_game(false, true, true, true, false));
-        assert!(!step_aside_game(false, true, true, false, true));
+        assert!(!game_foreground(false, false, false, true));
+        assert!(!game_foreground(false, true, false, true));
+    }
+
+    #[test]
+    fn only_current_native_start_from_an_opted_in_game_hands_off() {
+        let run = Run::default();
+        assert!(handoff_start(run, true, true, 12, 12));
+        assert!(!handoff_start(run, false, true, 12, 12));
+        assert!(!handoff_start(run, true, false, 12, 12));
+        assert!(!handoff_start(run, true, true, 12, 13));
+        assert!(!handoff_start(run, true, true, 0, 0));
+        assert!(!handoff_start(Run { trial: true, ..run }, true, true, 12, 12));
+        assert!(!handoff_start(Run { hands_off: true, ..run }, true, true, 12, 12));
+    }
+
+    #[test]
+    fn desktop_and_game_start_are_independent() {
+        let mut cfg = Config::default();
+        for desktop in [true, false] {
+            for games in [false, true] {
+                cfg.general.win_key = desktop;
+                cfg.games.win_key = games;
+                for hide in [false, true] {
+                    cfg.games.step_aside = hide;
+                    assert_eq!(win_shortcuts(&cfg, false, false), (desktop, false));
+                    assert_eq!(win_shortcuts(&cfg, true, false), (false, games));
+                    assert_eq!(win_shortcuts(&cfg, true, true), (false, false));
+                    assert_eq!(win_shortcuts(&cfg, false, true), (false, false));
+                }
+            }
+        }
     }
     #[test]
     fn a_game_has_only_the_screens_it_covers() {

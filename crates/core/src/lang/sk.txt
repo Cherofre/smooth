@@ -953,3 +953,7 @@ km/h = km/h
 20 s = 20 s
 Auto = Auto
 Every app = Každá aplikácia
+Floating music player = Plávajúci prehrávač hudby
+Drag the song title to move it = Presuňte ho potiahnutím názvu skladby
+Use Smooth Start in full-screen games = V hrách na celej obrazovke používať ponuku Štart aplikácie Smooth
+When off, Win opens and closes the Windows Start menu = Keď je táto možnosť vypnutá, Win otvára a zatvára ponuku Štart systému Windows

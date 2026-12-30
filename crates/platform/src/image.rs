@@ -205,7 +205,19 @@ pub fn from_hicon(icon: HICON) -> Option<Pixels> {
         let mask = from_hbitmap(i.hbmMask);
         let _ = DeleteObject(i.hbmColor.into());
         let _ = DeleteObject(i.hbmMask.into());
-        let mut p = color?;
+        // A monochrome HICON stacks AND and XOR masks. An all-transparent
+        // frame is often used to flash a tray icon without removing its slot.
+        let Some(mut p) = color else {
+            let m = mask?;
+            if m.h < 2 || m.h % 2 != 0 {
+                return None;
+            }
+            let (and, xor) = m.bgra.split_at(m.bgra.len() / 2);
+            if and.chunks_exact(4).all(|q| q[0] == 255) && xor.chunks_exact(4).all(|q| q[0] == 0) {
+                return Some(Pixels { w: m.w, h: m.h / 2, bgra: vec![0; and.len()] });
+            }
+            return None;
+        };
         if p.bgra.as_chunks::<4>().0.iter().all(|q| q[3] == 0) {
             // An old icon without alpha: the mask says what is transparent.
             let m = mask?;

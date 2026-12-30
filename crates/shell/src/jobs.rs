@@ -46,6 +46,7 @@ pub enum Msg {
     /// What is pinned in the Start menu of Windows, if it tells.
     StartPins(Option<Vec<smooth_core::tasks::Shortcut>>),
     Key(os::keys::Key),
+    Cloud(os::cloudmusic::Reply),
     Track(Option<os::media::Track>),
     Players(Vec<os::media::Player>),
     /// Recordings of the song with that key; `None` if nobody answered.
@@ -288,21 +289,47 @@ pub fn words(link: &Link, path: String) {
     thread("words", move || link.send(Msg::Words(os::ocr::read(&path).map(|l| read_text(&l)).map_err(|e| e.message()))));
 }
 
+// Disk details/activity stay live. Free space on the passive bar may be 30 seconds old.
+fn read_disks(ask: &os::stats::Ask, age: Option<Duration>) -> bool {
+    ask.disks && (ask.disk_activity || age.is_none_or(|d| d >= Duration::from_secs(30)))
+}
+
+#[test]
+fn only_passive_disk_space_is_cached() {
+    let bar = os::stats::Ask { disks: true, ..Default::default() };
+    assert!(read_disks(&bar, None));
+    assert!(!read_disks(&bar, Some(Duration::from_secs(29))));
+    assert!(read_disks(&bar, Some(Duration::from_secs(30))));
+    assert!(read_disks(&os::stats::Ask { disk_activity: true, ..bar.clone() }, Some(Duration::ZERO)));
+    assert!(!read_disks(&os::stats::Ask { disks: false, ..bar }, None));
+}
+
 /// Measures the computer when asked. `None`: nobody looks any more.
 pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
     let (tx, rx) = channel::<Option<os::stats::Ask>>();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
+        let mut cached: Option<(Instant, Vec<os::stats::Disk>)> = None;
         while let Ok(mut ask) = rx.recv() {
             while let Ok(next) = rx.try_recv() {
                 ask = next;
             }
-            let Some(ask) = ask else {
+            let Some(mut ask) = ask else {
+                cached = None;
                 s.rest();
                 continue;
             };
-            let now = s.sample(&ask);
+            let requested = ask.disks;
+            ask.disks = read_disks(&ask, cached.as_ref().map(|(at, _)| at.elapsed()));
+            let mut now = s.sample(&ask);
+            if ask.disks {
+                cached = Some((Instant::now(), now.disks.clone()));
+            } else if requested {
+                if let Some((_, disks)) = &cached {
+                    now.disks.clone_from(disks);
+                }
+            }
             let list = match &ask.top {
                 Some((by, windows)) => Some(s.top(6, *by, windows)),
                 None => {

@@ -563,6 +563,8 @@ Windows of these apps stay out of the bar and Alt+Tab, as in Windows. Switch on 
 Asks to be left out = 请求不显示
 Lets clicks through = 允许点击穿透
 What the pill opens = 点击胶囊后显示
+Floating music player = 悬浮音乐控件
+Drag the song title to move it = 拖动歌名即可调整位置
 Music = 音乐
 Timer and focus = 计时器和专注
 Remembers what you copied = 保存复制的内容
@@ -640,6 +642,8 @@ Ignore when it flashes = 忽略其闪烁
 Keep {} quiet = 不再提示 {} 的通知
 Wants your attention = 需要你的注意
 Taken over from Windows = 由 Smooth 接管
+Use Smooth Start in full-screen games = 全屏游戏时接管 Win 键
+When off, Win opens and closes the Windows Start menu = 关闭后，按 Win 打开或收起 Windows 原生开始菜单
 Windows key = Windows 键
 Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X = Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X
 System tools = 系统工具

@@ -315,8 +315,24 @@ impl App {
             Act::CloseWindow(h) => self.close_window(h),
 
             Act::Media(c) => {
-                if c == media::Cmd::Toggle {
-                    // Do not wait for the player to answer.
+                if let media::Cmd::Cloud(target, _) = c {
+                    if self.st.cloud != Some(target) || !self.st.players.is_empty() {
+                        return;
+                    }
+                }
+                if !self.st.music_clicks.accept(c, Instant::now()) {
+                    return;
+                }
+                if self.to.media.send(c).is_err() {
+                    self.st.music_clicks.pending = None;
+                    self.say(tr("Music"), tr("That did not work"));
+                    return;
+                }
+                if self.st.music_clicks.pending == Some(c) {
+                    self.dirty |= topic::MEDIA;
+                    self.later(Tick::Skip, if self.st.cloud.is_some() { 75 } else { 4000 });
+                }
+                if matches!(c, media::Cmd::Toggle | media::Cmd::Cloud(_, smooth_platform::cloudmusic::Control::Toggle)) {
                     if let Some(t) = &mut self.st.track {
                         (t.position, t.at, t.playing) = (t.now(), Instant::now(), !t.playing);
                         if let Some(k) = &mut self.st.keys {
@@ -325,7 +341,6 @@ impl App {
                         self.dirty |= topic::MEDIA;
                     }
                 }
-                let _ = self.to.media.send(c);
             }
             Act::Timer(s) => self.timer(Timer::new(s, false)),
             Act::Focus => self.timer(Timer::new(self.st.cfg.home.focus_minutes * 60, true)),
@@ -920,7 +935,10 @@ impl App {
             self.st.notes.retain(|n| n.id != filed);
         }
         if id != 0 {
-            self.to.notes(notify::Cmd::Remove(id));
+            // The local tray hint has no Windows notification to remove.
+            if id != crate::wecom::ID {
+                self.to.notes(notify::Cmd::Remove(id));
+            }
             self.st.notes.retain(|n| n.id != id);
         }
         if let Some(Toast { to: To::Timer(_), .. }) = self.st.toast.take_if(|t| t.note.id == id) {

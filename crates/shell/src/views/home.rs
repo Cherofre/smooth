@@ -251,12 +251,56 @@ pub fn player_name(st: &State, source: &str) -> String {
         _ => st.app_name(source),
     }
 }
+fn music_pin(ui: &mut Ui, r: Rect) {
+    let pinned = ui.st.cfg.home.floating_music;
+    let (glyph, label) = if pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Floating music player")) };
+    let act = Act::Set(std::rc::Rc::new(|c| c.home.floating_music ^= true));
+    ui.icon_button(r, glyph, label, act).tip = Some(label.into());
+}
+
+pub const PLAYER_SIZE: (f32, f32) = (364.0, 64.0);
+
+pub fn floating_music(ui: &mut Ui) {
+    let (st, c) = (ui.st, ui.c);
+    let Some(t) = &st.track else { return };
+    let area = ui.p.area();
+    let tint = music_color(st);
+    ui.p.fill_gradient(area, 20.0, &[(0.0, tint.alpha(0.22)), (1.0, tint.alpha(0.03))], true);
+    let mut a = area.inset(10.0, 10.0);
+    let cover = a.cut_left(44.0);
+    if let Some(k) = &st.cover {
+        ui.p.image(&k.1, cover, 11.0, 1.0);
+    } else {
+        ui.p.fill(cover, 11.0, c.track);
+        ui.picture(&IconRef::App(t.app.clone()), cover.center(30.0, 30.0));
+    }
+    a.cut_left(11.0);
+    let pin = a.cut_right(30.0).center(28.0, 28.0);
+    let keys = a.cut_right(108.0);
+    a.cut_right(8.0);
+    let title = rect(a.x, a.y + 2.0, a.w, 22.0);
+    let style = Ui::style(14.0, 600, c.text, Align::Left);
+    if st.cfg.look.marquee && st.moves() && !st.saving() && ui.p.measure(&t.title, 14.0, 600) > title.w {
+        ui.out.marquee = Some((title, t.title.clone(), style));
+    } else {
+        ui.p.text(&t.title, title, style);
+    }
+    let byline = rect(a.x, a.y + 23.0, a.w, 18.0);
+    if st.music_clicks.pending.is_some() {
+        ui.text(st.music_clicks.label(), byline, 12.0, 500, c.accent);
+    } else {
+        ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, byline, 12.0, 400, c.dim);
+    }
+    let [prev, toggle, next] = music_commands(st);
+    transport_keys(ui, keys, t.playing, prev, toggle, next);
+    music_pin(ui, pin);
+}
 
 fn media(ui: &mut Ui, r: Rect) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = &st.track else { return };
     let tint = music_color(st);
-    let open = player_target(st, &t.app).map(|act| match act {
+    let open = if t.sources == 0 { Some(Act::App(t.app.clone())) } else { player_target(st, &t.app) }.map(|act| match act {
         Act::App(id) => Act::Playing(id),
         other => other,
     });
@@ -276,6 +320,8 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     a.cut_left(14.0);
     let mut top = a.cut_top(40.0);
+    let pin = top.cut_right(30.0);
+    music_pin(ui, rect(pin.x, pin.y, 28.0, 28.0));
     if t.sources > 1 {
         use smooth_platform::media::Cmd;
         // With a dot for each, one goes straight to the right one. A long row of them says nothing.
@@ -305,7 +351,12 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     let artist = if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist };
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
-    ui.text(artist, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
+    let byline = rect(top.x, top.y + 20.0, top.w, 18.0);
+    if st.music_clicks.pending.is_some() {
+        ui.text(st.music_clicks.label(), byline, 12.5, 500, c.accent);
+    } else {
+        ui.text(artist, byline, 12.5, 400, c.dim);
+    }
     if let Some(act) = open {
         let tw = ui.p.measure(&t.title, 14.5, 600).max(ui.p.measure(artist, 12.5, 400));
         let hit = rect(top.x - 4.0, top.y, (tw + 8.0).min(top.w + 4.0), top.h);
@@ -337,8 +388,8 @@ fn media(ui: &mut Ui, r: Rect) {
             s.value = v;
         }
     }
-    use smooth_platform::media::Cmd;
-    transport_keys(ui, keys.cut_left(128.0), t.playing, t.can_prev.then_some(Cmd::Prev), Some(Cmd::Toggle), t.can_next.then_some(Cmd::Next));
+    let [prev, toggle, next] = music_commands(st);
+    transport_keys(ui, keys.cut_left(128.0), t.playing, prev, toggle, next);
     keys.cut_left(18.0);
     loudness(ui, keys, &t.app);
 }
@@ -370,6 +421,17 @@ fn loudness(ui: &mut Ui, mut r: Rect, source: &str) {
     spot.tip = Some(format!("{name}{}{}", smooth_core::i18n::comma(), super::bar::percent(v)));
 }
 
+pub(super) fn music_commands(st: &State) -> [Option<smooth_platform::media::Cmd>; 3] {
+    use smooth_platform::{cloudmusic::Control, media::Cmd};
+    let Some(t) = &st.track else { return [None; 3] };
+    if t.sources == 0 {
+        let Some(target) = st.cloud.filter(|_| st.players.is_empty()) else { return [None; 3] };
+        [Control::Previous, Control::Toggle, Control::Next].map(|key| Some(Cmd::Cloud(target, key)))
+    } else {
+        [t.can_prev.then_some(Cmd::Prev), Some(Cmd::Toggle), t.can_next.then_some(Cmd::Next)]
+    }
+}
+
 pub(super) fn transport_keys(
     ui: &mut Ui,
     keys: Rect,
@@ -379,9 +441,14 @@ pub(super) fn transport_keys(
     next: Option<smooth_platform::media::Cmd>,
 ) {
     let c = ui.c;
-    let m = keys.center(128.0, 32.0);
+    let m = keys.center(keys.w.clamp(96.0, 128.0), 32.0);
     // They point along the song, so they stay in their order.
-    let [p, k, n] = [0.0, 48.0, 96.0].map(|x| ui.fixed(rect(m.x + x, m.y, 32.0, 32.0), m));
+    let [p, k, n] = [0.0, (m.w - 32.0) / 2.0, m.w - 32.0].map(|x| ui.fixed(rect(m.x + x, m.y, 32.0, 32.0), m));
+    for (r, cmd) in [(p, prev), (n, next)] {
+        if cmd.is_some() && ui.st.music_clicks.pending == cmd {
+            ui.p.circle(r.cx(), r.cy(), 15.0, c.accent.alpha(0.22));
+        }
+    }
     if let Some(cmd) = prev {
         ui.icon_button(p, g::PREV, tr("Previous"), Act::Media(cmd));
     }

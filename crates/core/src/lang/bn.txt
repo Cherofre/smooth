@@ -950,3 +950,7 @@ km/h = কিমি/ঘ
 20 s = 20 সে
 Auto = অটো
 Every app = প্রতিটি অ্যাপ
+Floating music player = ভাসমান মিউজিক প্লেয়ার
+Drag the song title to move it = সরাতে গানের নাম টেনে আনুন
+Use Smooth Start in full-screen games = পূর্ণপর্দার গেমে Smooth-এর স্টার্ট মেনু ব্যবহার করুন
+When off, Win opens and closes the Windows Start menu = বন্ধ থাকলে Win কী দিয়ে Windows-এর স্টার্ট মেনু খোলা ও বন্ধ করা যায়

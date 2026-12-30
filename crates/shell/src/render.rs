@@ -206,6 +206,35 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
         }
         "calendar" => What::Calendar,
+        "cloud" | "cloud-paused" | "cloud-home" | "cloud-floating" | "cloud-skip" => {
+            st.cloud = Some(os::cloudmusic::Target { hwnd: 0, pid: 0 });
+            st.code = None;
+            st.events.clear();
+            st.players.clear();
+            let t = st.track.as_mut()?;
+            t.sources = 0;
+            t.playing = name != "cloud-paused";
+            t.title = "落日之后".into();
+            t.artist = "北岸乐队".into();
+            t.cover = None;
+            t.duration = 0.0;
+            t.can_seek = false;
+            if name == "cloud-skip" {
+                st.music_clicks.accept(os::media::Cmd::Cloud(st.cloud?, os::cloudmusic::Control::Next), Instant::now());
+            }
+            if name == "cloud-floating" {
+                st.cfg.home.floating_music = true;
+                What::FloatingMusic
+            } else if name == "cloud-home" {
+                What::Home
+            } else {
+                What::Island(Island::Pill)
+            }
+        }
+        "floating-music" => {
+            st.cfg.home.floating_music = true;
+            What::FloatingMusic
+        }
         "month" => {
             st.month = true;
             st.tab = Tab::Todo;
@@ -497,6 +526,16 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "note" => {
             st.toast = st.notes.first().map(|n| Toast { note: n.clone(), until: Instant::now() + Duration::from_secs(60), to: To::Sender });
             What::Note
+        }
+        "wheel" | "wheel-zero" | "wheel-max" | "wheel-low" => {
+            st.sound.volume = match name {
+                "wheel-zero" => 0.0,
+                "wheel-low" => 0.08,
+                "wheel-max" => 1.0,
+                _ => 0.62,
+            };
+            st.sound.muted = st.sound.volume == 0.0;
+            What::WheelVolume
         }
         "tip" => What::Tip("Visual Studio Code".into()),
         "tip-status" => What::Tip(views::bar::status(st).join(" · ")),
@@ -937,6 +976,48 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: 
         }
     })?;
     Ok((pw, ph, px))
+}
+
+#[test]
+#[ignore = "requires the Windows desktop compositor"]
+fn floating_player_hit_regions() -> Result<()> {
+    use crate::overlay::{Overlay, Shown, Side, Slot};
+    use os::media::Cmd;
+    use views::topic;
+
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _queue =
+        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    crate::win::register()?;
+    let gfx = Gfx::new()?;
+    let mut st = demo(true, None, None);
+    st.cfg.home.floating_music = true;
+    let monitor = os::util::Monitor { id: 1, name: "test".into(), x: -20000, y: -20000, w: 1920, h: 1080, scale: 1.5, primary: true };
+    let mut screen = Overlay::new(&gfx, &st, &monitor, false, false)?;
+    let motion = smooth_motion::Motion { reduced: true, ..Default::default() };
+    screen.step_aside(&st, motion, Side::Panel, None);
+    let r = layout::floating(screen.ctx, &st, views::home::PLAYER_SIZE, None);
+    let mut shown = Shown { music: Some((1, r)), ..Default::default() };
+    screen.refresh(&st, motion, &shown, topic::ALL)?;
+    assert_eq!(screen.hit(&st, r.x + 80.0, r.cy()), Some((Slot::Music, None)));
+    for (x, cmd) in [(232.0, Cmd::Prev), (270.0, Cmd::Toggle), (308.0, Cmd::Next)] {
+        let (slot, place) = screen.hit(&st, r.x + x, r.cy()).unwrap();
+        assert_eq!(slot, Slot::Music);
+        assert!(matches!(screen.spot(slot, place.unwrap()).unwrap().0.act, Act::Media(c) if c == cmd));
+    }
+    let moved = r.offset(-400.0, 210.0);
+    shown.music = Some((1, moved));
+    screen.refresh(&st, motion, &shown, topic::POSITION)?;
+    assert!(screen.hit(&st, r.cx(), r.cy()).is_none());
+    let (slot, place) = screen.hit(&st, moved.right() - 25.0, moved.cy()).unwrap();
+    let Act::Set(unpin) = &screen.spot(slot, place.unwrap()).unwrap().0.act else { panic!("expected unpin") };
+    unpin(&mut st.cfg);
+    assert!(!st.floating_music());
+    shown.music = None;
+    screen.step_aside(&st, motion, Side::Gone, None);
+    screen.refresh(&st, motion, &shown, topic::ALL)?;
+    assert!(screen.hit(&st, moved.cx(), moved.cy()).is_none());
+    Ok(())
 }
 
 /// A made-up day, so that every view has something to show.

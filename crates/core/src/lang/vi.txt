@@ -565,6 +565,8 @@ Windows of these apps stay out of the bar and Alt+Tab, as in Windows. Switch on 
 Asks to be left out = Yêu cầu không hiển thị
 Lets clicks through = Cho nhấp chuột xuyên qua
 What the pill opens = Mục mở từ nút trung tâm
+Floating music player = Trình phát nhạc nổi
+Drag the song title to move it = Kéo tên bài hát để di chuyển
 Music = Âm nhạc
 Timer and focus = Hẹn giờ và tập trung
 Remembers what you copied = Ghi nhớ những gì bạn đã sao chép
@@ -642,6 +644,8 @@ Ignore when it flashes = Bỏ qua khi nhấp nháy
 Keep {} quiet = Không hiện thông báo từ {}
 Wants your attention = Cần bạn chú ý
 Taken over from Windows = Thay cho Windows
+Use Smooth Start in full-screen games = Dùng menu Bắt đầu của Smooth khi chơi toàn màn hình
+When off, Win opens and closes the Windows Start menu = Khi tắt, Win mở và đóng menu Bắt đầu của Windows
 Windows key = Phím Windows
 Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X = Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X
 System tools = Công cụ hệ thống
