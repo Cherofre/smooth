@@ -8,7 +8,7 @@ use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev};
-use smooth_core::config::{Bar, Island};
+use smooth_core::config::{Bar, FloatingPosition, Island};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
@@ -39,6 +39,12 @@ pub enum Grab {
     /// An app being moved along the bar.
     App(String, isize),
     Island(Island),
+    /// A detached player. Keep its last saved position intact until release.
+    Music {
+        win: isize,
+        grip: (f32, f32),
+        preview: Option<FloatingPosition>,
+    },
     /// A window hanging on the pointer by its picture.
     Window,
 }
@@ -111,6 +117,13 @@ impl App {
         if matches!(self.grab, Grab::Window) {
             return self.haul();
         }
+        if let Grab::Music { win, grip, .. } = self.grab {
+            if let Some(position) = self.music_drop(grip, sx, sy) {
+                self.grab = Grab::Music { win, grip, preview: Some(position) };
+                self.dirty |= topic::POSITION;
+            }
+            return;
+        }
         self.at_the_edge(n);
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         match &self.grab {
@@ -180,7 +193,7 @@ impl App {
                 let i = *i;
                 self.drag_island(n, i, x);
             }
-            Grab::Window => {}
+            Grab::Window | Grab::Music { .. } => {}
         }
     }
 
@@ -292,11 +305,13 @@ impl App {
         }
         if let Some((_, slot, place)) = hit {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
-            if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
-                if i == Island::Pill && self.st.cloud.is_some() && !self.waiting(Tick::Cloud) {
+            if was.is_none_or(|w| (w.0, w.1) != (win, slot)) {
+                if matches!(slot, Slot::Music | Slot::Bar(Island::Pill)) && self.st.cloud.is_some() && !self.waiting(Tick::Cloud) {
                     self.after(Tick::Cloud, 0);
                 }
-                self.screens[n].lift(&self.st, i, true, self.motion);
+                if let Slot::Bar(i) = slot {
+                    self.screens[n].lift(&self.st, i, true, self.motion);
+                }
             }
             if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
                 self.screens[n].magnify(at.map(|a| a.0), self.motion);
@@ -392,6 +407,32 @@ impl App {
         }
     }
 
+    /// A non-activating window can miss moves and the button-up outside its region.
+    /// Check only during a drag, without taking focus from the user's application.
+    pub fn follow_music(&mut self) {
+        let Grab::Music { win, .. } = self.grab else { return };
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let (sx, sy) = self.pointer();
+        let primary = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        if unsafe { GetAsyncKeyState(primary.0 as i32) } >= 0 {
+            self.release(win, Button::Left, sx, sy);
+        } else {
+            if (sx, sy) != self.last {
+                self.moved(win, sx, sy);
+            }
+            self.after(Tick::MusicDrag, 16);
+        }
+    }
+
+    fn music_drop(&self, grip: (f32, f32), sx: i32, sy: i32) -> Option<FloatingPosition> {
+        let screen = self.screens.iter().find(|s| sx >= s.m.x && sy >= s.m.y && sx < s.m.x + s.m.w && sy < s.m.y + s.m.h)?;
+        if self.covered.contains(&screen.m.id) || self.game {
+            return None;
+        }
+        let (x, y) = screen.desktop_point(sx, sy);
+        Some(crate::layout::dragged(screen.ctx, self.st.cfg.bar.edge, crate::views::home::PLAYER_SIZE, &screen.m.name, x - grip.0, y - grip.1))
+    }
+
     fn press(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
@@ -412,6 +453,17 @@ impl App {
         }
         let Some((slot, place)) = hit else { return };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
+            if slot == Slot::Music && button == Button::Left {
+                if let Some(s) = self.screens[n].surface(slot) {
+                    win::capture(Some(h));
+                    self.last = (sx, sy);
+                    self.grab = Grab::Music { win: h, grip: (x - s.rect.x, y - s.rect.y), preview: None };
+                    if !self.run.hands_off {
+                        self.after(Tick::MusicDrag, 16);
+                    }
+                }
+                return;
+            }
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
@@ -536,6 +588,14 @@ impl App {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
+            Grab::Music { grip, preview, .. } => {
+                if button == Button::Left {
+                    if let Some(position) = self.music_drop(grip, sx, sy).or(preview) {
+                        self.set(|c| c.home.music_position = Some(position));
+                    }
+                }
+                self.dirty |= topic::POSITION;
+            }
             Grab::Window => self.drop_window(),
             _ => {}
         }
@@ -568,6 +628,7 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
+            Grab::Music { .. } => self.dirty |= topic::POSITION,
             Grab::Text(..) => {}
         }
     }
@@ -1100,7 +1161,7 @@ impl App {
     pub fn key(&mut self, k: keys::Key) {
         use keys::Key;
         let toggle = |a: &mut App, w: What, any: bool| {
-            let here = a.here();
+            let here = if w == What::Start { a.game_start_monitor().unwrap_or_else(|| a.here()) } else { a.here() };
             let open = a.shown.panel.as_ref().filter(|_| !a.soft).map(|p| (&p.what, p.monitor));
             match answer(open, &w, here, any) {
                 Answer::Close => a.close(true),

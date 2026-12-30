@@ -44,6 +44,7 @@ pub enum What {
     Menu(Menu),
     Tip(String),
     WheelVolume,
+    FloatingMusic,
     Settings(Page),
     Welcome(u8),
 }
@@ -527,6 +528,27 @@ fn live_cloud_title() {
 }
 
 #[test]
+fn detached_player_frees_the_pill_until_unpinned() {
+    let mut st = State::new(Default::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "zh-cn", accent: None });
+    st.cfg.home.floating_music = true;
+    assert!(!st.floating_music());
+    st.wins.push(os::wins::Win { hwnd: 3, pid: 4, exe: "cloudmusic.exe".into(), title: "A - Artist".into(), aumid: String::new(), minimized: true, monitor: 1 });
+    assert!(st.refresh_caption());
+    for playing in [false, true] {
+        st.track.as_mut().unwrap().playing = playing;
+        assert!(st.floating_music());
+        assert_ne!(st.pill(), Pill::Media);
+        st.cfg.home.floating_music = false;
+        assert_eq!(st.pill(), Pill::Media);
+        st.cfg.home.floating_music = true;
+    }
+    st.cfg.home.media = false;
+    assert!(!st.floating_music());
+    assert!(st.refresh_caption());
+    assert!(st.track.is_none());
+}
+
+#[test]
 fn slow_song_change_drops_repeats_and_keeps_the_pill() {
     use os::{cloudmusic::Control, media::Cmd};
     let mut st = State::new(Default::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "zh-cn", accent: None });
@@ -824,6 +846,10 @@ impl State {
             own
         }
     }
+    pub fn floating_music(&self) -> bool {
+        self.cfg.home.media && self.cfg.home.floating_music && self.track.is_some()
+    }
+
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
@@ -839,13 +865,13 @@ impl State {
             Pill::Code
         } else if self.timer.is_some() {
             Pill::Timer
-        } else if self.track.as_ref().is_some_and(|t| t.playing) {
+        } else if !self.floating_music() && self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
         } else if let Some((start, title)) = self.next_event() {
             Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.track.is_some() {
+        } else if !self.floating_music() && self.track.is_some() {
             Pill::Media
         } else {
             Pill::Idle

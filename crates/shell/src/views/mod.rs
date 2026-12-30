@@ -42,6 +42,7 @@ pub mod topic {
     pub const VIEW: u32 = 1 << 22;
     pub const UPDATE: u32 = 1 << 23;
     pub const PLAYERS: u32 = 1 << 24;
+    pub const POSITION: u32 = 1 << 25;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -50,6 +51,7 @@ pub fn title(st: &State, w: &What) -> String {
     use smooth_core::i18n::tr;
     match w {
         What::Home => tr("Home").into(),
+        What::FloatingMusic => st.track.as_ref().map_or_else(|| tr("Music").into(), |t| format!("{} – {}", t.title, t.artist)),
         What::Start => tr("Start").into(),
         What::Code => tr("Login code").into(),
         What::Clips => tr("Clipboard").into(),
@@ -100,6 +102,7 @@ pub fn topics(w: &What) -> u32 {
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
         What::WheelVolume => SOUND,
+        What::FloatingMusic => MEDIA | ICONS | PLAYERS,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
     }
 }
@@ -172,6 +175,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
         What::WheelVolume => bar::wheel_size(sh),
+        What::FloatingMusic => home::PLAYER_SIZE,
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
@@ -195,6 +199,7 @@ pub fn radius(w: &What, h: f32) -> f32 {
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
         What::WheelVolume => h / 2.0,
+        What::FloatingMusic => 20.0,
         What::Widget(_) | What::Weather | What::Windows(_) => 24.0,
         _ => 28.0,
     }
@@ -214,6 +219,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
         What::WheelVolume => bar::wheel_volume(ui),
+        What::FloatingMusic => home::floating_music(ui),
         What::Tip(t) => {
             let mut a = ui.p.area();
             if let Some(c) = swatch(t) {

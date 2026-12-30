@@ -49,6 +49,18 @@ pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
+// The Windows search host can also be the first window shown for a bare Win in a game.
+// Remember only the time of an explicit search shortcut, not individual keystrokes.
+static GAME_SEARCH: AtomicU64 = AtomicU64::new(0);
+
+fn game_search_shortcut(win_only: bool, win: bool, shift: bool, key: VIRTUAL_KEY) -> bool {
+    win_only && win && !shift && matches!(key, VK_S | VK_Q)
+}
+
+pub(crate) fn game_search_requested() -> bool {
+    let last = GAME_SEARCH.load(Relaxed);
+    last != 0 && unsafe { GetTickCount64() }.saturating_sub(last) < 1200
+}
 
 /// Seconds since keys for a screenshot were pressed: Print Screen or Win+Shift+S.
 pub fn since_snip() -> Option<u64> {
@@ -60,6 +72,8 @@ pub fn since_snip() -> Option<u64> {
 #[derive(Debug)]
 struct Machine {
     win: bool,
+    /// A Win press handed to Windows stays there even if Start loses focus before key-up.
+    start: bool,
     /// By a finger, not by a program.
     by_hand: bool,
     /// Windows itself has seen a Win key held during this press.
@@ -85,6 +99,7 @@ impl Default for Machine {
     fn default() -> Self {
         Self {
             win: false,
+            start: false,
             by_hand: false,
             win_async: false,
             win_at: 0,
@@ -118,6 +133,17 @@ struct On {
     /// Windows refuses the keys we would slip in. Some games see to that, even while they are minimised. Then the only
     /// way to keep its Start menu closed is not to tell it about Win at all.
     deaf: bool,
+}
+
+impl On {
+    fn win_down(&mut self, native_start: bool, mask: impl FnOnce() -> bool) {
+        // Even probing with a synthetic key can interfere with closing the native menu.
+        if native_start {
+            self.win = false;
+            self.win_only = false;
+        }
+        self.deaf = (self.win || self.win_only) && !mask();
+    }
 }
 
 /// The modifiers as Windows sees them.
@@ -198,7 +224,8 @@ impl Machine {
                     if !was && !self.win {
                         let with = self.alt || self.shift || self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
                         (self.win, self.win_async, self.used, self.with, self.kept, self.win_at) = (true, false, false, with, false, now);
-                        self.hidden = on.deaf && (on.win || on.win_only);
+                        self.start = on.win || on.win_only;
+                        self.hidden = on.deaf && self.start;
                     }
                     if self.hidden {
                         self.win_at = now;
@@ -207,7 +234,7 @@ impl Machine {
                 } else if !self.down[VK_LWIN.0 as usize] && !self.down[VK_RWIN.0 as usize] {
                     self.win_async = false;
                     let active = std::mem::replace(&mut self.win, false);
-                    if active && !self.used && (on.win || on.win_only || self.kept) {
+                    if active && !self.used && (self.kept || self.start && (on.win || on.win_only)) {
                         // Again, for those who hold Win back and give it to Windows only after the other key.
                         out.mask = true;
                         if !self.kept && !self.with {
@@ -369,7 +396,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let injected = k.flags.contains(LLKHF_INJECTED);
-                let on = On {
+                let mut on = On {
                     win_only: WIN_ONLY.load(Relaxed),
                     win: WIN.load(Relaxed),
                     alt_tab: ALT_TAB.load(Relaxed),
@@ -377,12 +404,21 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     clips: CLIPS.load(Relaxed),
                     notes: NOTES.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
-                    // Tried out before it matters: once Windows has seen Win it is too late.
-                    deaf: down && matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN) && !mask_key(),
+                    deaf: false,
                 };
+                if down && matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN) && STATE.with_borrow(|(m, _)| !m.win) {
+                    on.win_down(crate::wins::native_start_focused(), mask_key);
+                }
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
+                    if down && on.win_only {
+                        if matches!(v, VK_LWIN | VK_RWIN) && !m.win {
+                            GAME_SEARCH.store(0, Relaxed);
+                        } else if matches!(v, VK_S | VK_Q) && game_search_shortcut(on.win_only, m.win || held(VK_LWIN) || held(VK_RWIN), m.shift || held(VK_SHIFT), v) {
+                            GAME_SEARCH.store(GetTickCount64(), Relaxed);
+                        }
+                    }
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
@@ -481,6 +517,35 @@ mod tests {
             assert!(run(&mut Machine::default(), &ALL, keys).iter().all(|v| *v == Verdict::default()));
         }
     }
+    #[test]
+    fn native_start_closes_without_opening_smooth_on_release() {
+        for key in [LWIN, VK_RWIN.0] {
+            let mut m = Machine::default();
+            // Game with native Win, but an active hook for Alt+Tab.
+            let mut game = On { win: false, clips: false, ..ALL };
+            game.win_down(false, || panic!("native Win must not probe"));
+            assert_eq!(run(&mut m, &game, &[(key, true), (key, false)]), [Verdict::default(), Verdict::default()]);
+            // Game minimizes and desktop shortcuts resume while native Start has focus.
+            for mut on in [ALL, On { win: false, win_only: true, ..ALL }] {
+                on.win_down(true, || panic!("native Start must not probe"));
+                assert_eq!(m.step(key, true, &on, 100, false), Verdict::default());
+                assert_eq!(m.step(key, false, &ALL, 120, false), Verdict::default());
+            }
+            assert_eq!(run(&mut m, &ALL, &[(key, true), (key, false)])[1].key, Some(Key::Win));
+        }
+    }
+
+    #[test]
+    fn search_shortcuts_in_game_are_distinct_from_start_and_snip() {
+        for v in [VK_S, VK_Q] {
+            assert!(game_search_shortcut(true, true, false, v));
+            assert!(!game_search_shortcut(true, false, false, v));
+            assert!(!game_search_shortcut(true, true, true, v));
+        }
+        assert!(!game_search_shortcut(true, true, false, VK_LWIN));
+        assert!(!game_search_shortcut(false, true, false, VK_S));
+    }
+
     #[test]
     fn game_mode_keeps_win_combinations_native() {
         let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, deaf: false };

@@ -6,7 +6,7 @@ use smooth_core::layout::land;
 use smooth_core::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -439,16 +439,60 @@ pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> 
         q.left < r && q.right > l && q.top < b && q.bottom > t
     }
 }
+fn start_or_search(name: &str) -> bool {
+    ["StartMenuExperienceHost", "SearchHost", "SearchApp", "SearchUI"].iter().any(|s| name.eq_ignore_ascii_case(s))
+}
+
+fn game_start_host(name: &str, search_requested: bool) -> bool {
+    name.eq_ignore_ascii_case("StartMenuExperienceHost") || !search_requested && start_or_search(name)
+}
+
 fn is_shell_overlay(class: &str, exe: &str) -> bool {
     if matches!(class, "MultitaskingViewFrame" | "XamlExplorerHostIslandWindow" | "ForegroundStaging") {
         return true;
     }
     let name = file_stem(exe);
-    name.eq_ignore_ascii_case("StartMenuExperienceHost")
-        || name.eq_ignore_ascii_case("SearchHost")
-        || name.eq_ignore_ascii_case("SearchApp")
-        || name.eq_ignore_ascii_case("SearchUI")
-        || name.eq_ignore_ascii_case("ShellExperienceHost")
+    start_or_search(&name) || name.eq_ignore_ascii_case("ShellExperienceHost")
+}
+
+// Resolve the foreground owner on the window event thread, never in the keyboard hook.
+static NATIVE_START: AtomicIsize = AtomicIsize::new(0);
+
+fn note_start(h: HWND) -> Option<isize> {
+    let owner = if class(h) == "ApplicationFrameWindow" { unsafe { FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) }.unwrap_or(h) } else { h };
+    let name = process_path(pid(owner)).map(|exe| file_stem(&exe)).unwrap_or_default();
+    NATIVE_START.store(if start_or_search(&name) { id(h) } else { 0 }, Relaxed);
+    // Some games go straight to SearchHost when Win leaves the game.
+    game_start_host(&name, crate::keys::game_search_requested()).then_some(id(h))
+}
+
+pub(crate) fn native_start_focused() -> bool {
+    let start = NATIVE_START.load(Relaxed);
+    start != 0 && foreground() == start
+}
+
+fn system_start_window(root: &str, exe: &str, class: &str) -> bool {
+    if class != "Windows.UI.Core.CoreWindow" || root.is_empty() {
+        return false;
+    }
+    let apps = std::path::Path::new(root).join("SystemApps");
+    let path = std::path::Path::new(exe);
+    path.parent().and_then(|p| p.parent()).is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(apps.as_os_str()))
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && start_or_search(&file_stem(exe))
+}
+
+/// Ask only the verified foreground Windows flyout to dismiss itself. It retains
+/// foreground while animating out, then Windows restores the previous window.
+pub fn dismiss_game_start(native: isize) -> bool {
+    let h = hwnd(native);
+    let Some(exe) = process_path(pid(h)) else { return false };
+    let root = std::env::var("SystemRoot").unwrap_or_default();
+    system_start_window(&root, &exe, &class(h))
+        && game_start_host(&file_stem(&exe), crate::keys::game_search_requested())
+        && NATIVE_START.load(Relaxed) == native
+        && foreground() == native
+        && unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
 /// Whether `h` belongs to a native Windows shell overlay (Start menu, Search, Task View, etc.).
@@ -527,8 +571,8 @@ pub fn hide_bubble(h: isize) {
 pub enum Change {
     /// Something appeared, disappeared, moved between desktops, was dropped somewhere or minimised.
     List,
-    /// Another process took the foreground.
-    Foreground,
+    /// A possible Start handoff supplies a handle so delayed events can be checked against current focus.
+    Foreground { start: Option<isize> },
     /// The window in front moved or changed size; only with `FOLLOW`.
     Moved,
     /// A taskbar window of Explorer was shown.
@@ -559,8 +603,9 @@ pub fn watch(post: Post<Change>) {
         }
         let what = match ev {
             EVENT_SYSTEM_FOREGROUND => {
+                let start = note_start(h);
                 follow(h);
-                Change::Foreground
+                Change::Foreground { start }
             }
             // It may be on another screen now, which changes the list.
             EVENT_SYSTEM_MOVESIZEEND => Change::List,
@@ -624,7 +669,9 @@ pub fn watch(post: Post<Change>) {
         ] {
             SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
-        follow(GetForegroundWindow());
+        let front = GetForegroundWindow();
+        let _ = note_start(front);
+        follow(front);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
@@ -722,6 +769,32 @@ mod tests {
         assert!(!overlay_style(WS_EX_TOOLWINDOW));
         assert!(!overlay_style(WS_EX_TOPMOST));
     }
+    #[test]
+    fn native_start_and_search_are_distinct_from_other_overlays() {
+        for name in ["startmenuexperiencehost", "SEARCHHOST", "SearchApp", "SearchUI"] {
+            assert!(start_or_search(name));
+        }
+        for name in ["explorer", "ShellExperienceHost", "WuXia_Client_dx12", "smooth"] {
+            assert!(!start_or_search(name));
+        }
+        assert!(game_start_host("StartMenuExperienceHost", false));
+        assert!(game_start_host("SearchHost", false));
+        assert!(!game_start_host("SearchHost", true));
+        assert!(!game_start_host("explorer", false));
+    }
+
+    #[test]
+    fn only_windows_start_flyouts_can_be_dismissed() {
+        let root = r"C:\Windows";
+        let core = "Windows.UI.Core.CoreWindow";
+        let search = r"C:\WINDOWS\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe";
+        assert!(system_start_window(root, search, core));
+        assert!(system_start_window(root, r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe", core));
+        assert!(!system_start_window(root, search, "ApplicationFrameWindow"));
+        assert!(!system_start_window(root, r"D:\Tools\SearchHost.exe", core));
+        assert!(!system_start_window(root, r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\Other.exe", core));
+    }
+
     #[test]
     fn shell_overlay_identifies_windows_start_and_excludes_desktop_and_apps() {
         assert!(is_shell_overlay("Windows.UI.Core.CoreWindow", r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"));

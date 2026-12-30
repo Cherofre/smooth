@@ -44,6 +44,8 @@ pub enum Tick {
     Windows,
     /// Is anything covering a screen?
     Look,
+    /// Stop waiting for the native flyout to return focus to the game.
+    GameStart,
     Cover,
     Tip,
     TrayPopup,
@@ -66,6 +68,7 @@ pub enum Tick {
     Reveal,
     /// Is the window on the pointer still wanted there?
     Haul,
+    MusicDrag,
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
@@ -210,6 +213,12 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    /// Keyboard policy is independent of whether the bar steps aside.
+    game_foreground: bool,
+    /// The game and screen to return to if Windows receives Win before our hook does.
+    game_target: Option<(isize, isize)>,
+    /// Original game and native flyout while Windows animates the latter away.
+    pending_start: Option<(isize, isize)>,
     pub game: bool,
     visible: bool,
     /// The player whose sound moves the bars.
@@ -321,6 +330,9 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
+            game_foreground: false,
+            game_target: None,
+            pending_start: None,
             game: false,
             visible: true,
             listening: None,
@@ -656,6 +668,8 @@ impl App {
                 }
             }
             Tick::Haul => self.haul(),
+            Tick::MusicDrag => self.follow_music(),
+            Tick::GameStart => self.pending_start = None,
             Tick::Look => {
                 self.look_around();
                 self.after(Tick::Look, 2000);
@@ -1119,10 +1133,20 @@ impl App {
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
-            Msg::Windows(wins::Change::Foreground) => {
+            Msg::Windows(wins::Change::Foreground { start }) => {
                 self.tray_foreground(false);
-                if self.game {
+                if self.pending_start.is_some() {
+                    self.finish_game_start();
+                } else if let Some(native) = start {
+                    self.start_from_game(native);
+                } else if self.panel() == Some(&What::Start) && self.game_target.is_some_and(|(game, _)| self.before == game && wins::foreground() == game) {
+                    // A failed focus request does not produce WA_INACTIVE.
+                    self.close(false);
+                }
+                if self.game_foreground {
                     self.after(Tick::Windows, 40);
+                } else if self.st.cfg.games.win_key {
+                    self.after(Tick::Look, 0);
                 }
             }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
@@ -1466,9 +1490,9 @@ impl App {
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
         let on = !self.run.trial && !self.game;
-        let win_only = !self.run.trial && self.game && g.win_key;
+        let (win, win_only) = win_shortcuts(&self.st.cfg, self.game_foreground, self.run.trial);
         keys::WIN_ONLY.store(win_only, Relaxed);
-        keys::WIN.store(on && g.win_key, Relaxed);
+        keys::WIN.store(win, Relaxed);
         let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
@@ -1476,7 +1500,7 @@ impl App {
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips) {
+        if win || win_only || alt_tab || on && (g.media_keys || clips) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -1604,11 +1628,54 @@ impl App {
         }
     }
 
+    /// A full-screen game may keep the keyboard hook from seeing the first Win press.
+    /// When native Start takes focus, open Smooth once and let the focus change dismiss it.
+    fn start_from_game(&mut self, native: isize) {
+        let Some((game, monitor)) = self.game_target else { return };
+        if !handoff_start(self.run, self.st.cfg.games.win_key, self.game_foreground, native, wins::foreground()) || !wins::exists(game) || self.screen(monitor).is_none() {
+            return;
+        }
+        // Opening underneath Search leaves both menus visible. Wait for Windows
+        // to finish dismissing its own flyout before showing anything.
+        if wins::dismiss_game_start(native) {
+            self.pending_start = Some((game, native));
+            self.later(Tick::GameStart, 800);
+        }
+    }
+
+    fn finish_game_start(&mut self) {
+        let Some((game, native)) = self.pending_start else { return };
+        let front = wins::foreground();
+        if front == native || front == 0 {
+            return;
+        }
+        self.pending_start = None;
+        self.cancel(Tick::GameStart);
+        let Some((target, monitor)) = self.game_target else { return };
+        // A switch to another application cancels the request.
+        if target != game || !handoff_start(self.run, self.st.cfg.games.win_key, self.game_foreground, game, front) || self.screen(monitor).is_none() {
+            return;
+        }
+        self.open(What::Start, Some(monitor), None);
+        self.before = game;
+        let Some(s) = self.screen(monitor) else { return };
+        if wins::foreground() == game {
+            unsafe { SwitchToThisWindow(util::hwnd(s.input), true) };
+            if wins::foreground() == s.input {
+                win::release_cursor();
+            }
+        }
+    }
+
+    pub fn game_start_monitor(&self) -> Option<isize> {
+        self.game_target.map(|(_, monitor)| monitor).filter(|_| self.game_foreground && self.st.cfg.games.win_key)
+    }
+
     /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
         // Start takes focus from the game. Keep checking the window it will return to.
-        let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
+        let front = if self.game_foreground && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
         for s in &self.screens {
@@ -1627,8 +1694,18 @@ impl App {
             let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
             wins::fullscreen(front).is_some() && known || wins::game_running()
         };
-        let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
-        let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
+        let front_is_shell_overlay = self.game_foreground && !front_is_game && wins::shell_overlay(front);
+        let in_game = game_foreground(self.game_foreground, !covered.is_empty(), front_is_game, front_is_shell_overlay);
+        if !in_game {
+            self.game_target = None;
+            self.pending_start = None;
+        } else if front_is_game {
+            if let Some(monitor) = wins::fullscreen(front) {
+                self.game_target = Some((front, monitor));
+            }
+        }
+        let keys_changed = std::mem::replace(&mut self.game_foreground, in_game) != in_game;
+        let game = self.st.cfg.games.step_aside && in_game;
         if game != self.game {
             self.game = game;
             if game {
@@ -1641,6 +1718,8 @@ impl App {
                 s.vanish(game);
             }
             self.dirty |= topic::CLOCK;
+        } else if keys_changed {
+            self.take_keys();
         }
         if let Some(m) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
@@ -1659,8 +1738,28 @@ impl App {
         }
         self.aside();
     }
+    fn floating_music(&self) -> Option<(isize, Rect)> {
+        if !self.st.floating_music() || self.game {
+            return None;
+        }
+        let position = match &self.grab {
+            crate::input::Grab::Music { preview: Some(p), .. } => Some(p),
+            _ => self.st.cfg.home.music_position.as_ref(),
+        };
+        let screen = position.and_then(|p| self.screens.iter().find(|s| s.m.name == p.monitor)).or_else(|| self.screens.first())?;
+        if self.covered.contains(&screen.m.id) {
+            return None;
+        }
+        Some((screen.m.id, crate::layout::floating(screen.ctx, self.st.cfg.bar.edge, crate::views::home::PLAYER_SIZE, position)))
+    }
+
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        let music = self.floating_music();
+        if self.shown.music != music {
+            self.shown.music = music;
+            self.dirty |= topic::POSITION;
+        }
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id) || self.game && self.covered.is_empty();
@@ -1684,7 +1783,7 @@ impl App {
                 away,
                 revealed: self.revealed == Some(id),
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
+                middle: panel == Some(true) || cargo || music.is_some_and(|(m, _)| m == id) || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(full),
             });
             if s.side != side {
@@ -1844,9 +1943,11 @@ impl App {
                     }
                     win::focus(h);
                 }
-                if switcher && wins::foreground() == h {
+                if (switcher || self.game_foreground && what == What::Start) && wins::foreground() == h {
                     win::release_cursor();
-                    self.switch_cursor = Some(self.pointer());
+                    if switcher {
+                        self.switch_cursor = Some(self.pointer());
+                    }
                 }
             }
         }
@@ -2383,6 +2484,10 @@ impl App {
         };
         if g(&was) != g(&now) {
             self.take_over();
+        } else if was.games.win_key != now.games.win_key {
+            self.take_keys();
+        }
+        if g(&was) != g(&now) || was.games != now.games {
             self.look_around();
         }
         if !now.alerts.shots || !now.feeds.clipboard {
@@ -2487,12 +2592,20 @@ impl App {
     }
 }
 
-/// Whether Smooth should step aside for a game.
+/// Desktop Win shortcuts and the standalone Win key in a game are mutually exclusive.
+fn win_shortcuts(cfg: &Config, in_game: bool, trial: bool) -> (bool, bool) {
+    (!trial && !in_game && cfg.general.win_key, !trial && in_game && cfg.games.win_key)
+}
+
+fn handoff_start(run: Run, enabled: bool, in_game: bool, expected: isize, foreground: isize) -> bool {
+    enabled && in_game && !run.trial && !run.hands_off && expected != 0 && expected == foreground
+}
+
 /// While already stepped aside, keep hands off as long as a native Windows shell overlay (Start
 /// menu, Search, Task View) holds foreground focus so a second `Win` press closes the native menu
 /// instead of opening Smooth's bar and Start menu underneath it.
-fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
-    enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
+fn game_foreground(was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
+    covered && front_is_game || was_game && front_is_shell_overlay
 }
 
 /// Start the interface and stay in it until the end.
@@ -2518,20 +2631,47 @@ mod tests {
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {
         // Enter game mode when a fullscreen game covers a screen.
-        assert!(step_aside_game(true, false, true, true, false));
+        assert!(game_foreground(false, true, true, false));
         // Native Start opens over a borderless fullscreen game (still covered) -> stay stepped aside.
-        assert!(step_aside_game(true, true, true, false, true));
+        assert!(game_foreground(true, true, false, true));
         // Native Start opens after an exclusive fullscreen game minimizes (not covered) -> stay stepped aside.
-        assert!(step_aside_game(true, true, false, false, true));
+        assert!(game_foreground(true, false, false, true));
         // Focus leaves native Start for the desktop or a regular app -> exit game mode.
-        assert!(!step_aside_game(true, true, false, false, false));
-        assert!(!step_aside_game(true, true, true, false, false));
+        assert!(!game_foreground(true, false, false, false));
+        assert!(!game_foreground(true, true, false, false));
         // Native Start opened outside a game (or over a non-game fullscreen video) -> never enter game mode.
-        assert!(!step_aside_game(true, false, false, false, true));
-        assert!(!step_aside_game(true, false, true, false, true));
-        // Disabling the setting exits game mode immediately even while native Start is open.
-        assert!(!step_aside_game(false, true, true, true, false));
-        assert!(!step_aside_game(false, true, true, false, true));
+        assert!(!game_foreground(false, false, false, true));
+        assert!(!game_foreground(false, true, false, true));
+    }
+
+    #[test]
+    fn only_current_native_start_from_an_opted_in_game_hands_off() {
+        let run = Run::default();
+        assert!(handoff_start(run, true, true, 12, 12));
+        assert!(!handoff_start(run, false, true, 12, 12));
+        assert!(!handoff_start(run, true, false, 12, 12));
+        assert!(!handoff_start(run, true, true, 12, 13));
+        assert!(!handoff_start(run, true, true, 0, 0));
+        assert!(!handoff_start(Run { trial: true, ..run }, true, true, 12, 12));
+        assert!(!handoff_start(Run { hands_off: true, ..run }, true, true, 12, 12));
+    }
+
+    #[test]
+    fn desktop_and_game_start_are_independent() {
+        let mut cfg = Config::default();
+        for desktop in [true, false] {
+            for games in [false, true] {
+                cfg.general.win_key = desktop;
+                cfg.games.win_key = games;
+                for hide in [false, true] {
+                    cfg.games.step_aside = hide;
+                    assert_eq!(win_shortcuts(&cfg, false, false), (desktop, false));
+                    assert_eq!(win_shortcuts(&cfg, true, false), (false, games));
+                    assert_eq!(win_shortcuts(&cfg, true, true), (false, false));
+                    assert_eq!(win_shortcuts(&cfg, false, true), (false, false));
+                }
+            }
+        }
     }
     #[test]
     fn stale_levels_after_pause_are_ignored() {

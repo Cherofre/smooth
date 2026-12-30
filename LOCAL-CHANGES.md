@@ -2,6 +2,24 @@
 
 本地改编日期为 2026-12-29。基于 https://github.com/fursonek/smooth/tree/v0.6.0，按原项目的 GPL-3.0-only 许可证提供，许可证全文见 LICENSE。非官方构建，未签名。
 
+## 全屏游戏中的 Win 键
+
+“设置 → 快捷键 → 全屏游戏时接管 Win 键”默认关闭。全屏游戏里按 Win 打开 Windows 原生开始菜单，再按一次由 Windows 收起。切换到普通应用后，单按 Win 恢复使用桌面的“Windows 键”设置。要在游戏中用 Smooth 开始菜单，可以单独打开这个开关。
+
+打开接管后，按 Win 会在游戏所在的屏幕上显示 Smooth 开始菜单和任务栏，再按一次收起并切回游戏。天刀 DX12 客户端在本机切出时会先打开 Windows 搜索。遇到这种情况，Smooth 会请求系统收起已识别的开始菜单或搜索窗口，等焦点回到原游戏再显示自己的菜单。系统界面可能短暂闪现。如果中途切到其他应用，或 800 毫秒内没有回到原游戏，Smooth 会取消这次打开请求。
+
+检测到用户按下 Win+S 或 Win+Q 后，Smooth 会暂时把搜索窗口留给 Windows。若游戏屏蔽了组合键事件，两种入口可能无法区分。
+
+Alt+Tab 和“常规 → 全屏游戏模式”的设置独立保留。旧配置无需手动修改，新选项对应 `[games]` 下的 `win_key`。
+
+## 悬浮音乐控件
+
+![悬浮音乐控件示例](docs/floating-music.png)
+
+在“设置 → 主页面板”中打开“音乐”和“悬浮音乐控件”，也可以点击主页音乐卡片右上角的图钉。首次启用时，控件显示在主屏右上角。拖动封面或歌名可调整位置，松开后记住所在屏幕和相对位置。启用多屏任务栏时可以跨屏拖动。
+
+控件显示歌名、歌手和播放器支持的播放控制。点击最右侧的取消固定按钮，音乐就回到任务栏胶囊。悬浮期间仍可展开主页查看完整播放器。任务栏自动隐藏时控件仍然可用，暂停时保留，未识别到曲目时收起。全屏应用所在的屏幕和游戏模式下会暂时隐藏控件。
+
 ## 音量浮条
 
 | 深色主题 | 浅色主题 |
@@ -37,7 +55,13 @@ cargo build --locked --release -p smooth-shell
 cargo test --locked --release -p smooth-shell
 ```
 
-生成的程序在 target\release\smooth.exe。附带的网易云现场测试需要先打开显示“歌名 - 歌手”标题的网易云音乐窗口，再运行以下命令。
+生成的程序在 target\release\smooth.exe。在 Windows 桌面上可以运行以下命令，检查悬浮控件移动前后的点击区域。测试在屏幕外运行，不会切换实际播放的歌曲。
+
+```powershell
+cargo test --locked --release -p smooth-shell floating_player_hit_regions -- --ignored
+```
+
+附带的网易云现场测试需要先打开显示“歌名 - 歌手”标题的网易云音乐窗口，再运行以下命令。
 
 ```powershell
 cargo test --locked --release -p smooth-shell live_cloud_title -- --ignored

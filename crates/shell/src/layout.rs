@@ -3,7 +3,7 @@ use crate::state::State;
 use crate::ui::Ctx;
 use crate::views::bar;
 use smooth_compose::painter::Shared;
-use smooth_core::config::{Edge, Island};
+use smooth_core::config::{Edge, FloatingPosition, Island};
 use smooth_core::layout::{fit_apps, grow, row, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
@@ -12,6 +12,28 @@ pub const GAP: f32 = 8.0;
 pub const MARGIN: f32 = 8.0;
 /// The strip kept free for the bar.
 pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
+
+/// Keep a detached control clear of the bar, including while the bar is hidden.
+/// Store the fraction of travel, so a change of scale or resolution preserves the chosen corner.
+fn travel(ctx: Ctx, edge: Edge, (w, h): (f32, f32)) -> Rect {
+    let pad = 16.0;
+    let x = (ctx.w - w).clamp(0.0, pad);
+    let y = (ctx.h - h).clamp(0.0, pad + if edge == Edge::Top { STRIP } else { 0.0 });
+    rect(x, y, (ctx.w - w - pad * 2.0).max(0.0), (ctx.h - h - pad * 2.0 - STRIP).max(0.0))
+}
+
+pub fn floating(ctx: Ctx, edge: Edge, size: (f32, f32), pos: Option<&FloatingPosition>) -> Rect {
+    let r = travel(ctx, edge, size);
+    let (x, y) = pos.map_or((u16::MAX, 0), |p| (p.x, p.y));
+    let offset = |n: u16, span: f32| (n as f32 / u16::MAX as f32 * span).round();
+    rect(r.x + offset(x, r.w), r.y + offset(y, r.h), size.0, size.1)
+}
+
+pub fn dragged(ctx: Ctx, edge: Edge, size: (f32, f32), monitor: &str, x: f32, y: f32) -> FloatingPosition {
+    let r = travel(ctx, edge, size);
+    let fraction = |n: f32, span: f32| ((n / span.max(1.0)).clamp(0.0, 1.0) * u16::MAX as f32).round() as u16;
+    FloatingPosition { monitor: monitor.into(), x: fraction(x - r.x, r.w), y: fraction(y - r.y, r.h) }
+}
 
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
@@ -117,6 +139,24 @@ mod tests {
     }
     fn shared() -> Shared {
         Gfx::fonts().unwrap()
+    }
+    #[test]
+    fn floating_controls_remain_reachable() {
+        let (ctx, _) = screen(1920.0, 1080.0);
+        let size = crate::views::home::PLAYER_SIZE;
+        let first = floating(ctx, Edge::Bottom, size, None);
+        assert_eq!((first.right(), first.y), (1904.0, 16.0));
+        for edge in [Edge::Top, Edge::Bottom] {
+            let pos = dragged(ctx, edge, size, "second", 510.0, 414.0);
+            let r = floating(ctx, edge, size, Some(&pos));
+            assert_eq!((r.x, r.y), (510.0, 414.0));
+            let pos = dragged(ctx, edge, size, "second", -70.0, 2000.0);
+            let (small, _) = screen(800.0, 480.0);
+            let r = floating(small, edge, size, Some(&pos));
+            assert_eq!(r.x, 16.0);
+            assert!(r.bottom() <= small.h - if edge == Edge::Bottom { STRIP } else { 0.0 });
+            assert!(floating(small, edge, size, None).y >= if edge == Edge::Top { STRIP } else { 0.0 });
+        }
     }
     #[test]
     fn wheel_volume_never_resizes_or_reveals_the_bar() {
