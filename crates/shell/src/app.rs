@@ -1866,6 +1866,14 @@ impl App {
                 self.tray_foreground(false);
                 self.look_at_keyboard();
                 self.start_on_focus_change(start);
+                // Foreground switches need not produce a shell activation (e.g. UWP).
+                if !self.game && self.tray_menu.is_none() && !self.tray_hover.active() {
+                    if let Some(s) = self.shown.music.and_then(|(id, _)| self.screen(id)) {
+                        if wins::fullscreen(wins::foreground()) != Some(s.m.id) {
+                            s.raise();
+                        }
+                    }
+                }
             }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Banner) => {
@@ -2250,7 +2258,14 @@ impl App {
             self.dirty = topic::ALL;
         }
         match self.run.screens {
-            0 => self.with_bar(&self.st.cfg).into_iter().map(|n| all[n].clone()).collect(),
+            0 => {
+                let bars = self.with_bar(&self.st.cfg);
+                let mut screens: Vec<_> = bars.iter().map(|&n| all[n].clone()).collect();
+                if self.st.cfg.home.floating_music && self.st.cfg.home.media {
+                    screens.extend(all.into_iter().enumerate().filter(|(i, _)| !bars.contains(i)).map(|(_, m)| m));
+                }
+                screens
+            }
             bits => all.into_iter().enumerate().filter(|(n, _)| bits >> n & 1 == 1).map(|m| m.1).collect(),
         }
     }
@@ -2261,16 +2276,21 @@ impl App {
         self.screens.clear();
         // A game that changes the resolution brings us here while it has the screen.
         let full = wins::fullscreen(wins::foreground());
-        for m in self.monitors() {
+        let monitors = self.monitors();
+        let bars = if self.run.screens == 0 { self.with_bar(&self.st.cfg).len() } else { monitors.len() };
+        for (index, m) in monitors.iter().enumerate() {
             let game = self.game && taken(full.as_slice(), m.id);
-            self.screens.push(Overlay::new(&self.gfx, &self.st, &m, full == Some(m.id), game)?);
-        }
-        for s in &self.screens {
-            crate::drop::accept(s.input);
+            let music_only = index >= bars;
+            let mut screen = Overlay::new(&self.gfx, &self.st, m, music_only || full == Some(m.id), game)?;
+            screen.music_only = music_only;
+            if !music_only {
+                crate::drop::accept(screen.input);
+            }
+            self.screens.push(screen);
         }
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
         self.st.main = self.st.monitor;
-        self.st.bars = self.screens.iter().map(|s| s.m.id).collect();
+        self.st.bars = self.screens.iter().take(bars).map(|s| s.m.id).collect();
         // The one that told may be gone.
         self.st.told_on = None;
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
@@ -2753,6 +2773,11 @@ impl App {
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = if self.game { taken(&self.covered, id) } else { self.covered.contains(&id) };
+            if self.screens[n].music_only {
+                let side = if music.is_some_and(|(m, _)| m == id) { Side::Panel } else { Side::Gone };
+                self.screens[n].step_aside(&self.st, self.motion, side, None);
+                continue;
+            }
             if self.screens[n].keep_off(&self.st, full) {
                 self.dirty |= topic::CLOCK;
             }
@@ -2832,7 +2857,7 @@ impl App {
         (util::monitor_at(x, y) == s.m.id).then(|| s.along((x, y)))
     }
     pub fn at_edge(&self, s: &Overlay) -> bool {
-        self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0)) && !s.spares(self.pointer())
+        !s.music_only && self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0)) && !s.spares(self.pointer())
     }
     fn near(&self, s: &Overlay) -> bool {
         // The pill of an upright bar can be much deeper than the others.
@@ -2876,7 +2901,7 @@ impl App {
     pub fn here(&self) -> isize {
         let (x, y) = util::cursor();
         let m = util::monitor_at(x, y);
-        if self.screens.iter().any(|s| s.m.id == m) {
+        if self.st.bars.contains(&m) {
             m
         } else {
             self.st.monitor
@@ -3776,7 +3801,8 @@ impl App {
             }
             self.after(Tick::Restyle, 25);
         }
-        if was.general.size != now.general.size || was.bar.edge != now.bar.edge || self.with_bar(&was) != self.with_bar(&now) {
+        let extra_screens = |c: &Config| c.home.floating_music && c.home.media && self.with_bar(c).len() < self.st.displays.len();
+        if was.general.size != now.general.size || was.bar.edge != now.bar.edge || self.with_bar(&was) != self.with_bar(&now) || extra_screens(&was) != extra_screens(&now) {
             let open = self.shown.panel.clone();
             self.start_over();
             // Stay in the settings while trying things out.

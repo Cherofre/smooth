@@ -413,6 +413,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "pill.cloud_progress",
             "home.media",
             "home.floating_music",
+            "home.music_scale",
             "pill.music",
             "pill.keys",
             "pill.progress",
@@ -928,7 +929,34 @@ fn music(l: &mut List) {
     l.section(tr("Home panel"));
     l.toggle(label("Show the music card"), "", cfg.home.media, |c| c.home.media ^= true);
     if cfg.home.media {
-        l.toggle(tr("Floating music player"), tr("Drag the song title to move it"), cfg.home.floating_music, |c| c.home.floating_music ^= true);
+        l.toggle(tr("Floating music player"), label("Drag the cover or title to another screen"), cfg.home.floating_music, |c| c.home.floating_music ^= true);
+        if cfg.home.floating_music {
+            if st.displays.len() > 1 {
+                let saved = cfg.home.music_position.as_ref();
+                let current = saved.and_then(|p| st.displays.iter().find(|d| d.key == p.monitor || d.device == p.monitor)).map_or(st.main, |d| d.monitor);
+                let name = st.displays.iter().find(|d| d.monitor == current).map_or("", |d| d.name.as_str());
+                let choices = st
+                    .displays
+                    .iter()
+                    .enumerate()
+                    .map(|(n, d)| {
+                        let monitor = d.key.clone();
+                        let change: Change = Rc::new(move |cfg| {
+                            let (x, y) = cfg.home.music_position.as_ref().map_or((u16::MAX, 0), |p| (p.x, p.y));
+                            cfg.home.music_position = Some(smooth_core::config::FloatingPosition { monitor: monitor.clone(), x, y });
+                        });
+                        ((n + 1).to_string(), d.monitor == current, Act::Set(change))
+                    })
+                    .collect::<Vec<_>>();
+                l.choose(label("Player screen"), name, &choices);
+            }
+            let size = cfg.home.music_scale;
+            l.pick(
+                &format!("{}  {size}%", label("Player size")),
+                label("Drag a bottom corner or use Ctrl + wheel"),
+                picks!(size, home.music_scale; "80%" => 80, "100%" => 100, "125%" => 125, "150%" => 150),
+            );
+        }
     }
 }
 

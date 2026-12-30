@@ -1009,8 +1009,47 @@ fn floating_player_hit_regions() -> Result<()> {
         assert_eq!(slot, Slot::Music);
         assert!(matches!(screen.spot(slot, place.unwrap()).unwrap().0.act, Act::Media(c) if c == cmd));
     }
+    // The compositor crops the drawing window to the Dock on idle frames.
+    // A live player (including one on a display with no Dock) must remain inside.
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GetWindowRect, GWL_EXSTYLE, WS_EX_TOPMOST};
+    let visible = |overlay: &Overlay, area: Rect| {
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            GetWindowRect(os::util::hwnd(overlay.show), &mut rect).unwrap();
+            for win in [overlay.show, overlay.input] {
+                assert_ne!(GetWindowLongW(os::util::hwnd(win), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
+            }
+        }
+        assert!(rect.left <= overlay.m.x + (area.x * overlay.scale) as i32 && rect.top <= overlay.m.y + (area.y * overlay.scale) as i32);
+        assert!(rect.right >= overlay.m.x + (area.right() * overlay.scale) as i32 && rect.bottom >= overlay.m.y + (area.bottom() * overlay.scale) as i32);
+    };
+    screen.tick(Instant::now());
+    visible(&screen, r);
+    let mut extra = Overlay::new(&gfx, &st, &os::util::Monitor { id: 2, name: "left".into(), x: -21920, y: -19635, w: 1920, h: 1080, scale: 1.0, primary: false }, true, false)?;
+    extra.music_only = true;
+    screen.step_aside(&st, motion, Side::Gone, None);
+    extra.step_aside(&st, motion, Side::Panel, None);
+    for scale in [75, 100, 125, 160] {
+        let target = layout::floating(extra.ctx, &st, layout::player_size(extra.ctx, &st, scale), None);
+        shown.music = Some((2, target));
+        screen.refresh(&st, motion, &shown, topic::POSITION)?;
+        extra.refresh(&st, motion, &shown, topic::POSITION)?;
+        extra.tick(Instant::now());
+        visible(&extra, target);
+        assert!(extra.bar.is_empty());
+        assert!(screen.hit(&st, r.cx(), r.cy()).is_none());
+        let k = target.w / 364.0;
+        let (slot, place) = extra.hit(&st, target.x + 270.0 * k, target.cy()).unwrap();
+        assert_eq!(slot, Slot::Music);
+        assert!(matches!(extra.spot(slot, place.unwrap()).unwrap().0.act, Act::Media(Cmd::Toggle)));
+        assert_eq!(extra.hit(&st, target.right() - 12.0 * k, target.bottom() - 11.0 * k), Some((Slot::Music, None)));
+    }
+    extra.step_aside(&st, motion, Side::Gone, None);
+    screen.step_aside(&st, motion, Side::Panel, None);
     let moved = r.offset(-400.0, 210.0);
     shown.music = Some((1, moved));
+    extra.refresh(&st, motion, &shown, topic::POSITION)?;
+    assert!(extra.surface(Slot::Music).is_none());
     screen.refresh(&st, motion, &shown, topic::POSITION)?;
     assert!(screen.hit(&st, r.cx(), r.cy()).is_none());
     let (slot, place) = screen.hit(&st, moved.right() - 25.0, moved.cy()).unwrap();
@@ -1181,7 +1220,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.wifi_ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
     st.screens = vec![os::power::Screen { monitor: 1, level: 0.7 }];
-    st.displays = [(1, "DELL U2723QE"), (2, "LG ULTRAGEAR (1)"), (3, "LG ULTRAGEAR (2)")].map(|(monitor, name)| Display { monitor, key: name.into(), name: name.into() }).to_vec();
+    st.displays = [(1, "DELL U2723QE"), (2, "LG ULTRAGEAR (1)"), (3, "LG ULTRAGEAR (2)")].map(|(monitor, name)| Display { monitor, device: name.into(), key: name.into(), name: name.into() }).to_vec();
     st.bars = vec![1, 2, 3];
     st.mode = Some(os::power::Mode::Balanced);
     st.can_hibernate = true;

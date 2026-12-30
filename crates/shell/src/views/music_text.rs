@@ -3,6 +3,10 @@ pub(super) fn label(en: &'static str) -> &'static str {
     let (cn, tw) = match en {
         "Bilibili" => ("哔哩哔哩（B站）", "嗶哩嗶哩（B站）"),
         "QQ Browser" => ("QQ 浏览器", "QQ 瀏覽器"),
+        "Drag the cover or title to another screen" => ("拖动封面或歌名可跨屏移动", "拖曳封面或歌名可跨螢幕移動"),
+        "Player screen" => ("悬浮窗所在屏幕", "浮動視窗所在螢幕"),
+        "Player size" => ("悬浮窗大小", "浮動視窗大小"),
+        "Drag a bottom corner or use Ctrl + wheel" => ("拖动底角或按 Ctrl 滚动滚轮", "拖曳底角或按 Ctrl 捲動滾輪"),
         "Media sources" => ("媒体来源", "媒體來源"),
         "Show videos" => ("显示视频", "顯示影片"),
         "Applies to sessions that Windows identifies as video" => ("仅影响 Windows 标记为视频的内容", "僅影響 Windows 標記為影片的內容"),

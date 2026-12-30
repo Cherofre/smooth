@@ -40,6 +40,15 @@ fn travel(ctx: Ctx, st: &State, (w, h): (f32, f32)) -> Rect {
     rect(x, y, (ctx.w - w - x - pad(Edge::Right)).max(0.0), (ctx.h - h - y - pad(Edge::Bottom)).max(0.0))
 }
 
+/// The saved scale is independent of monitor DPI. A narrow display may
+/// temporarily constrain it without changing the user's preference.
+pub fn player_size(ctx: Ctx, st: &State, percent: u16) -> (f32, f32) {
+    let (w, h) = crate::views::home::PLAYER_SIZE;
+    let room = travel(ctx, st, (0.0, 0.0));
+    let scale = (percent.clamp(75, 160) as f32 / 100.0).min(room.w / w).min(room.h / h).max(0.01);
+    ((w * scale).round(), (h * scale).round())
+}
+
 pub fn floating(ctx: Ctx, st: &State, size: (f32, f32), pos: Option<&FloatingPosition>) -> Rect {
     let r = travel(ctx, st, size);
     let (x, y) = pos.map_or((u16::MAX, 0), |p| (p.x, p.y));
@@ -385,6 +394,21 @@ mod tests {
             assert_eq!(r.x, 16.0 + if edge == Edge::Left { strip(&st) } else { 0.0 });
             assert!(r.bottom() <= small.h - if edge == Edge::Bottom { strip(&st) } else { 0.0 });
             assert!(floating(small, &st, size, None).y >= if edge == Edge::Top { strip(&st) } else { 0.0 });
+        }
+    }
+    #[test]
+    fn player_scale_preserves_the_chosen_corner_on_small_screens() {
+        let (ctx, mut st) = screen(480.0, 320.0);
+        for edge in [Edge::Top, Edge::Right, Edge::Bottom, Edge::Left] {
+            st.cfg.bar.edge = edge;
+            for percent in [0, 75, 100, 125, 160, u16::MAX] {
+                let size = player_size(ctx, &st, percent);
+                let r = floating(ctx, &st, size, None);
+                assert!(on_screen(ctx, r), "{edge:?} {percent} {r:?}");
+                assert!((size.1 - size.0 * 64.0 / 364.0).abs() < 0.7);
+                let p = dragged(ctx, &st, size, "monitor", r.x, r.y);
+                assert_eq!(floating(ctx, &st, size, Some(&p)), r);
+            }
         }
     }
     #[test]

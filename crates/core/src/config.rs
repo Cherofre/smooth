@@ -951,6 +951,8 @@ pub struct Home {
     /// The pill shows a new song for a moment, whatever else it has to say.
     pub new_songs: bool,
     pub floating_music: bool,
+    /// Scale of the pinned player as a percentage of its original size.
+    pub music_scale: u16,
     pub music_position: Option<FloatingPosition>,
     pub timer: bool,
     pub stash: bool,
@@ -1257,6 +1259,7 @@ impl Default for Home {
         Self {
             media: true,
             floating_music: false,
+            music_scale: 100,
             music_position: None,
             new_songs: false,
             timer: true,
@@ -1449,6 +1452,7 @@ impl Config {
         let size = &mut self.general.size;
         *size = if size.is_finite() { size.clamp(General::SIZE_MIN, General::SIZE_MAX).round() } else { 100.0 };
         self.bar.repair();
+        self.home.music_scale = self.home.music_scale.clamp(75, 160);
         let mut seen = std::collections::HashSet::new();
         self.quick.tiles.retain(|t| seen.insert(*t));
         if let Some(pins) = &mut self.bar.start_pins {
@@ -1677,6 +1681,8 @@ mod tests {
         assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
         c.bar.floating_panels = true;
         assert!(!Config::parse("[home]\nmedia = true").home.floating_music);
+        assert_eq!(c.home.music_scale, 100);
+        c.home.music_scale = 145;
         c.home.floating_music = true;
         c.home.music_position = Some(FloatingPosition { monitor: r"\\.\DISPLAY2".into(), x: u16::MAX, y: 3400 });
         assert!(!c.bar.order.contains(&Island::ShowDesktop));

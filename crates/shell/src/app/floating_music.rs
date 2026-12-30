@@ -7,15 +7,19 @@ impl App {
         if !self.st.floating_music() || self.game {
             return None;
         }
-        let position = match &self.grab {
-            crate::input::Grab::Music { preview: Some(p), .. } => Some(p),
-            _ => self.st.cfg.home.music_position.as_ref(),
+        let home = &self.st.cfg.home;
+        let (position, scale) = match &self.grab {
+            crate::input::Grab::Music { preview: Some(p), .. } => (Some(&p.pos), p.scale),
+            _ => (home.music_position.as_ref(), home.music_scale),
         };
-        let screen = position.and_then(|p| self.screens.iter().find(|s| s.m.name == p.monitor)).or_else(|| self.screens.first())?;
-        if self.covered.contains(&screen.m.id) {
-            return None;
-        }
-        Some((screen.m.id, crate::layout::floating(screen.ctx, &self.st, crate::views::home::PLAYER_SIZE, position)))
+        let screen = position
+            .and_then(|p| {
+                let id = self.st.displays.iter().find(|d| d.key == p.monitor).map(|d| d.monitor);
+                self.screens.iter().find(|s| Some(s.m.id) == id || s.m.name == p.monitor)
+            })
+            .or_else(|| self.screens.first())?;
+        let size = crate::layout::player_size(screen.ctx, &self.st, scale);
+        Some((screen.m.id, crate::layout::floating(screen.ctx, &self.st, size, position)))
     }
 
     pub(super) fn update_floating_music(&mut self) -> Option<(isize, Rect)> {

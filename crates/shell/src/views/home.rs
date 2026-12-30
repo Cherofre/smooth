@@ -251,11 +251,16 @@ pub fn player_name(st: &State, source: &str) -> String {
         _ => st.app_name(source),
     }
 }
+fn media_icon(ui: &mut Ui, r: Rect, glyph: char, label: &str, act: Act, scale: f32) {
+    ui.p.icon(glyph, r, 15.0 * scale, ui.c.dim);
+    ui.spot(r, label, r.h / 2.0, act).tip = Some(label.into());
+}
+
 fn music_pin(ui: &mut Ui, r: Rect) {
     let pinned = ui.st.cfg.home.floating_music;
     let (glyph, label) = if pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Floating music player")) };
     let act = Act::Set(std::rc::Rc::new(|c| c.home.floating_music ^= true));
-    ui.icon_button(r, glyph, label, act).tip = Some(label.into());
+    media_icon(ui, r, glyph, label, act, r.h / 28.0);
 }
 
 pub const PLAYER_SIZE: (f32, f32) = (364.0, 64.0);
@@ -264,40 +269,50 @@ pub fn floating_music(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = &st.track else { return };
     let area = ui.p.area();
+    let k = area.w / PLAYER_SIZE.0;
     let tint = music_color(st);
-    ui.p.fill_gradient(area, 20.0, &[(0.0, tint.alpha(0.22)), (1.0, tint.alpha(0.03))], true);
-    let mut a = area.inset(10.0, 10.0);
-    let cover = a.cut_left(44.0);
-    if let Some(k) = &st.cover {
-        ui.p.image(&k.1, cover, 11.0, 1.0);
+    ui.p.fill_gradient(area, 20.0 * k, &[(0.0, tint.alpha(0.22)), (1.0, tint.alpha(0.03))], true);
+    let mut a = area.inset(10.0 * k, 10.0 * k);
+    let cover = a.cut_left(44.0 * k);
+    if let Some(image) = &st.cover {
+        ui.p.image(&image.1, cover, 11.0 * k, 1.0);
     } else {
-        ui.p.fill(cover, 11.0, c.track);
-        ui.picture(&IconRef::App(t.app.clone()), cover.center(30.0, 30.0));
+        ui.p.fill(cover, 11.0 * k, c.track);
+        ui.picture(&IconRef::App(t.app.clone()), cover.center(30.0 * k, 30.0 * k));
     }
-    a.cut_left(11.0);
-    let pin = a.cut_right(30.0).center(28.0, 28.0);
-    let keys = a.cut_right(108.0);
-    a.cut_right(8.0);
-    let title = rect(a.x, a.y + 2.0, a.w, 22.0);
-    let style = Ui::style(14.0, 600, c.text, Align::Left);
-    if st.cfg.look.marquee && st.moves() && !st.saving() && ui.p.measure(&t.title, 14.0, 600) > title.w {
+    a.cut_left(11.0 * k);
+    let pin = a.cut_right(30.0 * k).center(28.0 * k, 28.0 * k);
+    let keys = a.cut_right(108.0 * k);
+    a.cut_right(8.0 * k);
+    let title = rect(a.x, a.y + 2.0 * k, a.w, 22.0 * k);
+    let style = Ui::style(14.0 * k, 600, c.text, Align::Left);
+    if st.cfg.look.marquee && st.moves() && !st.saving() && ui.p.measure(&t.title, 14.0 * k, 600) > title.w {
         ui.out.marquee = Some((title, t.title.clone(), style));
     } else {
         ui.p.text(&t.title, title, style);
     }
-    let byline = rect(a.x, a.y + 23.0, a.w, 18.0);
+    let byline = rect(a.x, a.y + 23.0 * k, a.w, 18.0 * k);
     if st.music_clicks.pending.is_some() {
-        ui.text(st.music_clicks.label(), byline, 12.0, 500, c.accent);
+        ui.text(st.music_clicks.label(), byline, 12.0 * k, 500, c.accent);
     } else {
-        ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, byline, 12.0, 400, c.dim);
+        ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, byline, 12.0 * k, 400, c.dim);
     }
     let [prev, toggle, next] = music_commands(st);
     if st.cloud.is_some() && st.has_sessions {
-        ui.icon_button(keys.center(30.0, 30.0), g::HEADPHONES, super::music_text::label("Open NetEase to control playback while other media sessions are present"), Act::Playing(t.app.clone()));
+        ui.icon_button(
+            keys.center(30.0 * k, 30.0 * k),
+            g::HEADPHONES,
+            super::music_text::label("Open NetEase to control playback while other media sessions are present"),
+            Act::Playing(t.app.clone()),
+        );
     } else {
-        transport_keys(ui, keys, t.playing, prev, toggle, next);
+        transport_at_scale(ui, keys, t.playing, [prev, toggle, next], k);
     }
     music_pin(ui, pin);
+    // A small diagonal grip, clear of the unpin button and rounded corner.
+    for (x, y) in [(19.0, 6.0), (14.5, 10.5), (10.0, 15.0)] {
+        ui.p.circle(area.right() - x * k, area.bottom() - y * k, 1.1 * k, c.dim.alpha(0.72));
+    }
 }
 
 fn media(ui: &mut Ui, r: Rect) {
@@ -455,30 +470,34 @@ pub(super) fn transport_keys(
     toggle: Option<smooth_platform::media::Cmd>,
     next: Option<smooth_platform::media::Cmd>,
 ) {
+    transport_at_scale(ui, keys, playing, [prev, toggle, next], 1.0);
+}
+
+fn transport_at_scale(ui: &mut Ui, keys: Rect, playing: bool, [prev, toggle, next]: [Option<smooth_platform::media::Cmd>; 3], scale: f32) {
     let c = ui.c;
-    let m = keys.center(keys.w.clamp(96.0, 128.0), 32.0);
+    let m = keys.center(keys.w.clamp(96.0 * scale, 128.0 * scale), 32.0 * scale);
     // They point along the song, so they stay in their order.
-    let [p, k, n] = [0.0, (m.w - 32.0) / 2.0, m.w - 32.0].map(|x| ui.fixed(rect(m.x + x, m.y, 32.0, 32.0), m));
+    let [p, k, n] = [0.0, (m.w - 32.0 * scale) / 2.0, m.w - 32.0 * scale].map(|x| ui.fixed(rect(m.x + x, m.y, 32.0 * scale, 32.0 * scale), m));
     for (r, cmd) in [(p, prev), (n, next)] {
         if cmd.is_some() && ui.st.music_clicks.pending == cmd {
-            ui.p.circle(r.cx(), r.cy(), 15.0, c.accent.alpha(0.22));
+            ui.p.circle(r.cx(), r.cy(), 15.0 * scale, c.accent.alpha(0.22));
         }
     }
     if let Some(cmd) = prev {
-        ui.icon_button(p, g::PREV, tr("Previous"), Act::Media(cmd));
+        media_icon(ui, p, g::PREV, tr("Previous"), Act::Media(cmd), scale);
     }
     if let Some(cmd) = toggle {
-        ui.p.circle(k.cx(), k.cy(), 16.0, c.text);
+        ui.p.circle(k.cx(), k.cy(), 16.0 * scale, c.text);
         let ink = match c.edge {
             Some(_) => c.solid,
             None if c.dark => smooth_core::color::rgb(0x111114),
             None => smooth_core::color::Color::WHITE,
         };
-        ui.p.icon(if playing { g::PAUSE } else { g::PLAY }, k, 14.0, ink);
-        ui.spot(k, if playing { tr("Pause") } else { tr("Play") }, 16.0, Act::Media(cmd));
+        ui.p.icon(if playing { g::PAUSE } else { g::PLAY }, k, 14.0 * scale, ink);
+        ui.spot(k, if playing { tr("Pause") } else { tr("Play") }, 16.0 * scale, Act::Media(cmd));
     }
     if let Some(cmd) = next {
-        ui.icon_button(n, g::NEXT, tr("Next"), Act::Media(cmd));
+        media_icon(ui, n, g::NEXT, tr("Next"), Act::Media(cmd), scale);
     }
 }
 

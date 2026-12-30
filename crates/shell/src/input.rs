@@ -1,4 +1,5 @@
 //! The mouse and the keyboard.
+mod player;
 use crate::acts::At;
 use crate::app::{App, Tick};
 use crate::drop::{self, Does, Hint, Load};
@@ -12,7 +13,7 @@ use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev, Touch};
 use smooth_compose::reading::starts_rtl;
-use smooth_core::config::{Bar, FloatingPosition, General, Island, Scrolling, TrayDrop, Wheel};
+use smooth_core::config::{Bar, General, Island, Scrolling, TrayDrop, Wheel};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::finger::{self, Finger, Lift, Step, Under};
 use smooth_core::i18n::{plural, tr};
@@ -66,8 +67,8 @@ pub enum Grab {
     /// A detached player. Keep its last saved position intact until release.
     Music {
         win: isize,
-        grip: (f32, f32),
-        preview: Option<FloatingPosition>,
+        grip: player::Grip,
+        preview: Option<player::Placement>,
     },
     /// A window hanging on the pointer by its picture.
     Window,
@@ -158,6 +159,9 @@ impl App {
             Ev::Press(h, b, x, y) => self.press(h, b, x, y),
             Ev::Release(h, b, x, y) => self.release(h, b, x, y),
             // Letting go ourselves also reports this, perhaps after the next press.
+            // A non-activating window can lose capture at the monitor boundary.
+            // The short-lived drag timer still follows the physical button.
+            Ev::Lost if matches!(self.grab, Grab::Music { .. }) && !self.run.hands_off => self.follow_music(),
             Ev::Lost if !win::captured() => self.let_go(),
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
             Ev::Touch(h, t, x, y) => self.touch(h, t, x, y),
@@ -412,6 +416,11 @@ impl App {
     pub fn point(&mut self, n: usize, at: Option<(f32, f32)>) {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).filter(|(s, _)| self.modal_allows(*s)).map(|(s, p)| (win, s, p));
+        let corner = match (hit, at) {
+            (Some((_, Slot::Music, None)), Some((x, y))) => self.screens[n].surface(Slot::Music).map_or(0, |s| player::corner(s.rect, x, y)),
+            _ => 0,
+        };
+        win::resize_cursor(corner);
         self.pointer = at.map(|(x, y)| (win, x, y));
         let edge = hit.zip(at).filter(|((_, s, _), (x, y))| self.screens[n].edge(*s, *x, *y).is_some()).map(|(h, _)| (h.0, h.1));
         if edge != self.edge {
@@ -676,15 +685,6 @@ impl App {
         }
     }
 
-    fn music_drop(&self, grip: (f32, f32), sx: i32, sy: i32) -> Option<FloatingPosition> {
-        let screen = self.screens.iter().find(|s| sx >= s.m.x && sy >= s.m.y && sx < s.m.x + s.m.w && sy < s.m.y + s.m.h)?;
-        if self.covered.contains(&screen.m.id) || self.game {
-            return None;
-        }
-        let (x, y) = screen.desktop_point(sx, sy);
-        Some(crate::layout::dragged(screen.ctx, &self.st, crate::views::home::PLAYER_SIZE, &screen.m.name, x - grip.0, y - grip.1))
-    }
-
     fn press(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         self.dropping = false;
@@ -753,7 +753,7 @@ impl App {
                 if let Some(s) = self.screens[n].surface(slot) {
                     win::capture(Some(h));
                     self.last = (sx, sy);
-                    self.grab = Grab::Music { win: h, grip: (x - s.rect.x, y - s.rect.y), preview: None };
+                    self.grab = Grab::Music { win: h, grip: player::Grip::at(s.rect, x, y, self.screens[n].m.id), preview: None };
                     if !self.run.hands_off {
                         self.after(Tick::MusicDrag, 16);
                     }
@@ -928,9 +928,14 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Music { grip, preview, .. } => {
+                self.cancel(Tick::MusicDrag);
+                win::resize_cursor(0);
                 if button == Button::Left {
                     if let Some(position) = self.music_drop(grip, sx, sy).or(preview) {
-                        self.set(|c| c.home.music_position = Some(position));
+                        self.set(|c| {
+                            c.home.music_position = Some(position.pos);
+                            c.home.music_scale = position.scale;
+                        });
                     }
                 }
                 self.dirty |= topic::POSITION;
@@ -976,7 +981,11 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Music { .. } => self.dirty |= topic::POSITION,
+            Grab::Music { .. } => {
+                self.cancel(Tick::MusicDrag);
+                win::resize_cursor(0);
+                self.dirty |= topic::POSITION;
+            }
             Grab::Tray => self.drop_tray(true),
             Grab::Text(..) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside => {}
         }
@@ -1183,6 +1192,13 @@ impl App {
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
         if !self.modal_allows(slot) {
+            return;
+        }
+        if slot == Slot::Music && win::held(VK_CONTROL) && matches!(self.grab, Grab::None) {
+            let steps = self.steps.turn(turn.delta, turn.fine, Instant::now());
+            if steps != 0 {
+                self.set(|c| c.home.music_scale = (c.home.music_scale as i32 + 5 * steps).clamp(75, 160) as u16);
+            }
             return;
         }
         // Not those in a list, which has to scroll on when one of them comes along.

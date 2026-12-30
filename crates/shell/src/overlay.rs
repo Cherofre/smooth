@@ -268,6 +268,7 @@ pub struct Overlay {
     held: Option<Held>,
     region: Vec<(i32, i32, i32, i32, i32)>,
     pub side: Side,
+    pub music_only: bool,
     /// The pill is out without the others, so it takes the middle of the screen.
     alone: bool,
     /// What was out of sight goes to its new place unseen.
@@ -357,6 +358,7 @@ impl Overlay {
             shot_flight: None,
             held: None,
             region: vec![],
+            music_only: false,
             side: if covered { Side::Gone } else { Side::Here },
             alone: false,
             unseen: false,
@@ -459,7 +461,7 @@ impl Overlay {
 
     /// Keep maximised windows off the bar.
     pub fn reserve(&mut self, st: &State, on: bool) {
-        if !on {
+        if self.music_only || !on {
             self.forget_strip();
             return;
         }
@@ -585,13 +587,41 @@ impl Overlay {
         line.go(px(self.edge.place((self.ctx.w, self.ctx.h), place), self.scale), SIZE.1 * self.scale / 2.0, None, time)
     }
 
+    fn update_music(&mut self, st: &State, motion: Motion, music: Option<(isize, Rect)>, dirty: u32) -> Result<()> {
+        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let size = self.whole_screen();
+        // Below every panel, including a Home panel that grows out of the bar.
+        // The input region and the visual must follow the pointer without a spring.
+        match (self.music.as_mut(), music) {
+            (Some(s), Some((_, r))) => s.update(&cx, &What::FloatingMusic, r, dirty, None)?,
+            (None, Some((_, r))) => {
+                let s = Surface::new(&cx, &self.style, size, &What::FloatingMusic, r, (0.5, 0.5))?;
+                self.bars.Children()?.InsertAtBottom(&s.glass.root)?;
+                s.glass.show()?;
+                self.music = Some(s);
+                self.raise();
+            }
+            (Some(s), None) => {
+                self.bars.Children()?.Remove(&s.glass.root)?;
+                self.music = None;
+            }
+            (None, None) => {}
+        }
+
+        Ok(())
+    }
+
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
-        // Moving within a screen changes only the player's transform and its click region.
         let music = shown.music.filter(|(id, _)| *id == self.m.id);
-        if dirty == views::topic::POSITION && self.music.is_some() == music.is_some() {
-            if let Some((_, r)) = music {
-                self.with(st, motion, Slot::Music, |cx, s| s.update(cx, &What::FloatingMusic, r, dirty, None)).transpose()?;
+        let had_music = self.music.is_some();
+        if had_music || music.is_some() {
+            self.update_music(st, motion, music, dirty)?;
+        }
+        // A screen without a Dock has just the player. Moving across displays
+        // must also discard the source display's click region.
+        if self.music_only || (dirty == views::topic::POSITION && had_music == music.is_some()) {
+            if had_music || music.is_some() {
                 self.mask(st);
             }
             return Ok(());
@@ -769,23 +799,6 @@ impl Overlay {
             self.carry(st, motion, None, |i| self.side.shows(i).then_some(true));
         }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-
-        // Below every panel, including a Home panel that grows out of the bar.
-        // The input region and the visual must follow the pointer without a spring.
-        match (self.music.as_mut(), music) {
-            (Some(s), Some((_, r))) => s.update(&cx, &What::FloatingMusic, r, dirty, None)?,
-            (None, Some((_, r))) => {
-                let s = Surface::new(&cx, &self.style, size, &What::FloatingMusic, r, (0.5, 0.5))?;
-                self.bars.Children()?.InsertAtBottom(&s.glass.root)?;
-                s.glass.show()?;
-                self.music = Some(s);
-            }
-            (Some(s), None) => {
-                self.bars.Children()?.Remove(&s.glass.root)?;
-                self.music = None;
-            }
-            (None, None) => {}
-        }
 
         // What floats: at most one popover, one sheet, one menu, one tooltip.
         let floating =
@@ -1074,7 +1087,7 @@ impl Overlay {
         if self.covers {
             v.push((0, 0, self.m.w, self.m.h, 0));
         }
-        if self.side != Side::Here && !self.kept_off {
+        if !self.music_only && self.side != Side::Here && !self.kept_off {
             // A thread at the edge brings the bar back.
             let r = strip_rect(&Monitor { x: 0, y: 0, ..self.m.clone() }, self.edge, self.strip());
             v.push(match self.edge {
@@ -1477,7 +1490,7 @@ impl Overlay {
     /// Cover no more of the screen than what is drawn needs. Whoever lets you pick a window, like the Snipping Tool,
     /// takes the topmost one under the pointer, and would find nothing but ours. Returns when to look again.
     fn fit(&mut self, now: Instant) -> Option<Instant> {
-        let open = [&self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
+        let open = [&self.music, &self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
             || self.bar.iter().any(|b| !matches!(b.1.what, What::Island(_)))
             || !self.leaving.is_empty()
             || !self.fading_drags.is_empty()
@@ -1561,7 +1574,7 @@ impl Overlay {
         if !self.out {
             self.lift_up(self.show);
         }
-        if self.side != Side::Gone || !self.kept_off {
+        if self.music.is_some() || self.side != Side::Gone || !self.kept_off {
             self.lift_up(self.input);
         }
     }

@@ -826,6 +826,8 @@ pub struct State {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
     pub monitor: isize,
+    /// Device name saved by earlier player versions.
+    pub device: String,
     /// Stays the same when the computer or the screen starts again.
     pub key: String,
     pub name: String,
@@ -844,6 +846,7 @@ impl Display {
             let before = same().filter(|o| (o.x, o.y) < (m.x, m.y)).count();
             Display {
                 monitor: m.id,
+                device: m.name.clone(),
                 // Some virtual screens share one path. Their names in Windows are different.
                 key: path(m).filter(|p| all.iter().filter(|o| path(o) == Some(*p)).count() == 1).unwrap_or(&m.name).clone(),
                 name: if same().count() > 1 { format!("{label} ({})", before + 1) } else { label },
@@ -1668,7 +1671,7 @@ pub mod tests {
     #[test]
     fn what_is_said_of_one_screen_counts_beside_others() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let display = |monitor, key: &str| Display { monitor, key: key.into(), name: key.into() };
+        let display = |monitor, key: &str| Display { monitor, device: key.into(), key: key.into(), name: key.into() };
         st.displays = vec![display(1, "desk"), display(2, "tv")];
         st.cfg.bar.on_screen("tv", |s| (s.hide, s.without) = (Some(Hide::Always), vec![Island::Status]));
         st.only = Some("tv".into());
