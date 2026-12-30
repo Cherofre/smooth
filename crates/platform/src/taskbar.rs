@@ -6,7 +6,7 @@ use crate::util::data_dir;
 use smooth_core::config::Edge;
 use smooth_core::layout::Sides;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -199,19 +199,58 @@ fn clear(h: HWND) {
 fn is_clear(h: HWND) -> bool {
     alpha(h) == Some(0)
 }
+// Keep Explorer's auto-hide and work area intact while the native launcher is
+// over a game. Existing cover jobs must respect the same monitor selection.
+static GAME_MENU: AtomicIsize = AtomicIsize::new(0);
+
+fn with_menu(h: HWND) -> bool {
+    let monitor = GAME_MENU.load(SeqCst);
+    monitor != 0 && crate::wins::monitor_of(h.0 as isize) == monitor
+}
+
+fn menu_opacity(h: HWND, visible: bool) {
+    unsafe {
+        if !GetPropW(h, CLEAR).is_invalid() {
+            let level = if visible { 255 } else { 0 };
+            if alpha(h) != Some(level) {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), level, LWA_ALPHA);
+            }
+        }
+    }
+}
+
+pub fn game_menu(monitor: Option<isize>) {
+    let target = monitor.unwrap_or(0);
+    if GAME_MENU.swap(target, SeqCst) != target {
+        ask(|| {
+            if !RETURNED.load(SeqCst) && hidden() {
+                for h in explorer_bars() {
+                    menu_opacity(h, with_menu(h));
+                }
+            }
+        });
+    }
+}
+
 /// Every taskbar that can be seen goes: at once, and see-through as soon as Explorer has answered. One that cannot be made so stays hidden.
 fn clear_all() {
     for h in explorer_bars() {
-        cover_one(h);
-        clear(h);
-        if is_clear(h) && !unsafe { IsWindowVisible(h) }.as_bool() {
+        let menu = with_menu(h);
+        if !menu || unsafe { GetPropW(h, CLEAR) }.is_invalid() {
+            cover_one(h);
+            clear(h);
+        }
+        if menu {
+            menu_opacity(h, true);
+        }
+        if (menu || is_clear(h)) && !unsafe { IsWindowVisible(h) }.as_bool() {
             let _ = unsafe { ShowWindowAsync(h, SW_SHOWNA) };
         }
     }
 }
 /// Not waiting: if Explorer hangs, the bar must not hang with it.
 fn cover_one(h: HWND) -> bool {
-    let seen = !is_clear(h) && unsafe { IsWindowVisible(h) }.as_bool();
+    let seen = !with_menu(h) && !is_clear(h) && unsafe { IsWindowVisible(h) }.as_bool();
     if seen {
         let _ = unsafe { ShowWindowAsync(h, SW_HIDE) };
     }
@@ -490,6 +529,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(!calm(Duration::from_secs(600)), "only just");
+    }
+    #[test]
+    fn native_game_menu_only_reveals_bars_hidden_by_smooth() {
+        unsafe {
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+            SetLayeredWindowAttributes(h, COLORREF(0), 123, LWA_ALPHA).unwrap();
+            menu_opacity(h, true);
+            menu_opacity(h, false);
+            assert_eq!(alpha(h), Some(123));
+            clear(h);
+            for visible in [true, true, false, true, false] {
+                menu_opacity(h, visible);
+                assert_eq!(alpha(h), Some(if visible { 255 } else { 0 }));
+                assert!(!GetPropW(h, CLEAR).is_invalid());
+            }
+            solid(h);
+            assert_eq!(alpha(h), Some(255));
+            DestroyWindow(h).unwrap();
+        }
     }
     #[test]
     fn a_window_made_clear_can_be_put_back() {

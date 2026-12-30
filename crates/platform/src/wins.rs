@@ -719,7 +719,7 @@ fn note_start(h: HWND) -> Option<isize> {
     game_start_host(&name, crate::keys::game_search_requested()).then_some(id(h))
 }
 
-pub(crate) fn native_start_focused() -> bool {
+pub fn native_start_focused() -> bool {
     let start = NATIVE_START.load(Relaxed);
     start != 0 && foreground() == start
 }

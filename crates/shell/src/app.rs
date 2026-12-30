@@ -1821,6 +1821,7 @@ impl App {
             Msg::Windows(wins::Change::Foreground { start }) => {
                 self.tray_foreground(false);
                 self.look_at_keyboard();
+                self.sync_game_menu();
                 if !self.game_foreground {
                     self.replace_start();
                 } else if self.pending_start.is_some() {
@@ -2639,6 +2640,11 @@ impl App {
         }
     }
 
+    fn sync_game_menu(&self) {
+        let monitor = if native_game_menu(self.run, &self.st.cfg, self.game_foreground) && wins::native_start_focused() { Some(wins::monitor_of(wins::foreground())) } else { None };
+        taskbar::game_menu(monitor);
+    }
+
     /// A full-screen game may keep the keyboard hook from seeing the first Win press.
     /// When native Start takes focus, open Smooth once and let the focus change dismiss it.
     fn start_from_game(&mut self, native: isize) {
@@ -2738,6 +2744,7 @@ impl App {
             }
         }
         let keys_changed = std::mem::replace(&mut self.game_foreground, in_game) != in_game;
+        self.sync_game_menu();
         let game = self.st.cfg.games.step_aside && in_game;
         let changed = game != self.game;
         if changed {
@@ -4088,6 +4095,10 @@ fn win_shortcuts(cfg: &Config, in_game: bool, trial: bool) -> (bool, bool) {
     (!trial && !in_game && cfg.general.win_key, !trial && in_game && cfg.games.win_key)
 }
 
+fn native_game_menu(run: Run, cfg: &Config, in_game: bool) -> bool {
+    in_game && cfg.general.replace_taskbar && !cfg.games.win_key && !run.trial && !run.hands_off
+}
+
 fn handoff_start(run: Run, enabled: bool, in_game: bool, expected: isize, foreground: isize) -> bool {
     enabled && in_game && !run.trial && !run.hands_off && expected != 0 && expected == foreground
 }
@@ -4193,6 +4204,22 @@ mod tests {
         assert!(!handoff_start(Run { hands_off: true, ..run }, true, true, 12, 12));
     }
 
+    #[test]
+    fn game_taskbar_follows_only_native_start() {
+        let mut cfg = Config::default();
+        let run = Run::default();
+        cfg.general.replace_taskbar = true;
+        cfg.games.win_key = false;
+        assert!(native_game_menu(run, &cfg, true));
+        assert!(!native_game_menu(run, &cfg, false));
+        assert!(!native_game_menu(Run { trial: true, ..run }, &cfg, true));
+        assert!(!native_game_menu(Run { hands_off: true, ..run }, &cfg, true));
+        cfg.games.win_key = true;
+        assert!(!native_game_menu(run, &cfg, true));
+        cfg.games.win_key = false;
+        cfg.general.replace_taskbar = false;
+        assert!(!native_game_menu(run, &cfg, true));
+    }
     #[test]
     fn desktop_and_game_start_are_independent() {
         let mut cfg = Config::default();
