@@ -292,7 +292,11 @@ pub fn floating_music(ui: &mut Ui) {
         ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, byline, 12.0, 400, c.dim);
     }
     let [prev, toggle, next] = music_commands(st);
-    transport_keys(ui, keys, t.playing, prev, toggle, next);
+    if st.cloud.is_some() && st.has_sessions {
+        ui.icon_button(keys.center(30.0, 30.0), g::HEADPHONES, super::music_text::label("Open NetEase to control playback while other media sessions are present"), Act::Playing(t.app.clone()));
+    } else {
+        transport_keys(ui, keys, t.playing, prev, toggle, next);
+    }
     music_pin(ui, pin);
 }
 
@@ -322,20 +326,23 @@ fn media(ui: &mut Ui, r: Rect) {
     let mut top = a.cut_top(40.0);
     let pin = top.cut_right(30.0);
     music_pin(ui, rect(pin.x, pin.y, 28.0, 28.0));
-    if t.sources > 1 {
+    let count = st.players.len() + usize::from(st.caption_available);
+    if count > 1 {
         use smooth_platform::media::Cmd;
         // With a dot for each, one goes straight to the right one. A long row of them says nothing.
-        let dots = if t.sources <= 5 { t.sources } else { 0 };
+        let dots = if count <= 5 { count } else { 0 };
+        let selected = if t.sources == 0 { Some(st.players.len()) } else { t.source };
+        let pick = |i: usize| st.players.get(i).map_or(Cmd::PickCaption, |p| Cmd::Source(p.key));
         let b = top.cut_right((dots as f32 * 13.0).max(30.0));
-        ui.icon_button(rect(b.cx() - 14.0, b.y - 3.0, 28.0, 28.0), g::CAST, tr("Another player"), Act::Media(Cmd::Source(t.source.map_or(0, |i| (i + 1) % t.sources))));
+        ui.icon_button(rect(b.cx() - 14.0, b.y - 3.0, 28.0, 28.0), g::CAST, tr("Another player"), Act::Media(pick(selected.map_or(0, |i| (i + 1) % count))));
         for i in 0..dots {
             let r = rect(b.cx() + (i as f32 - dots as f32 / 2.0) * 13.0, b.y + 25.0, 13.0, 15.0);
-            let on = t.source == Some(i);
+            let on = selected == Some(i);
             ui.p.circle(r.cx(), r.cy(), if on { 3.0 } else { 2.5 }, if on { c.text } else { c.faint });
-            let who = st.players.get(i).filter(|_| st.players.len() == t.sources).map(|p| player_name(st, &p.app));
-            let s = ui.spot(r, who.as_deref().unwrap_or(tr("Another player")), 6.5, Act::Media(Cmd::Source(i)));
+            let who = st.players.get(i).map_or_else(|| super::music_text::label("NetEase Cloud Music").to_string(), |p| player_name(st, &p.app));
+            let s = ui.spot(r, &who, 6.5, Act::Media(pick(i)));
             s.role = Role::Toggle(on);
-            s.tip = who;
+            s.tip = Some(who);
         }
         top.cut_right(6.0);
     }
@@ -368,7 +375,10 @@ fn media(ui: &mut Ui, r: Rect) {
     if t.duration > 0.0 {
         // A song runs from left to right in every language.
         let mut ends = [now, t.duration].map(|s| countdown(s as i64));
-        let w = ui.p.measure(&ends[1], 11.5, 400) + 10.0;
+        if t.sources == 0 {
+            ends[0].insert(0, '≈');
+        }
+        let w = ui.p.measure(&ends[1], 11.5, 400) + if t.sources == 0 { 22.0 } else { 10.0 };
         if st.rtl {
             ends.reverse();
         }
@@ -389,7 +399,12 @@ fn media(ui: &mut Ui, r: Rect) {
         }
     }
     let [prev, toggle, next] = music_commands(st);
-    transport_keys(ui, keys.cut_left(128.0), t.playing, prev, toggle, next);
+    let buttons = keys.cut_left(128.0);
+    if st.cloud.is_some() && st.has_sessions {
+        ui.button(buttons, Some(g::HEADPHONES), tr("Open"), Kind::Quiet, Act::Playing(t.app.clone()));
+    } else {
+        transport_keys(ui, buttons, t.playing, prev, toggle, next);
+    }
     keys.cut_left(18.0);
     loudness(ui, keys, &t.app);
 }
@@ -425,7 +440,7 @@ pub(super) fn music_commands(st: &State) -> [Option<smooth_platform::media::Cmd>
     use smooth_platform::{cloudmusic::Control, media::Cmd};
     let Some(t) = &st.track else { return [None; 3] };
     if t.sources == 0 {
-        let Some(target) = st.cloud.filter(|_| st.players.is_empty()) else { return [None; 3] };
+        let Some(target) = st.cloud.filter(|_| !st.has_sessions) else { return [None; 3] };
         [Control::Previous, Control::Toggle, Control::Next].map(|key| Some(Cmd::Cloud(target, key)))
     } else {
         [t.can_prev.then_some(Cmd::Prev), Some(Cmd::Toggle), t.can_next.then_some(Cmd::Next)]

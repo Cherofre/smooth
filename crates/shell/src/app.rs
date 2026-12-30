@@ -474,7 +474,7 @@ impl App {
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         st.installed = crate::install::installed();
-        media::quiet(&st.cfg.pill.quiet);
+        media::configure(&st.cfg.pill);
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players), link.post(Msg::Cloud)),
@@ -870,6 +870,10 @@ impl App {
         }
         // The second hand: a running timer, or a song that is being looked at.
         let card = self.music_card();
+        // Verify pause/resume only while our player is visible. Never poll the database here.
+        if self.st.cloud.is_some() && self.visible && (card || self.shown.music.is_some() || self.sees_music()) && !self.waiting(Tick::Cloud) {
+            self.after(Tick::Cloud, 5000);
+        }
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
@@ -1024,6 +1028,7 @@ impl App {
                 if let media::Cmd::Cloud(target, _) = cmd {
                     if self.st.cloud == Some(target) && wins::pid(util::hwnd(target.hwnd)) == target.pid && self.st.check_song(target, wins::title(target.hwnd)) {
                         self.dirty |= topic::MEDIA | topic::APPS;
+                        self.lyrics();
                         self.after(Tick::Cloud, 350);
                         return;
                     }
@@ -1042,7 +1047,15 @@ impl App {
             }
             Tick::Cloud => {
                 if let Some(target) = self.st.cloud {
-                    let _ = self.to.media.send(media::Cmd::Cloud(target, os::cloudmusic::Control::Read));
+                    use os::cloudmusic::Control;
+                    let timing = self.st.cfg.pill.cloud_progress
+                        && (self.st.cfg.pill.progress || self.st.cfg.pill.lyrics || self.st.cfg.home.media)
+                        && self.st.track.as_ref().is_some_and(|t| t.duration == 0.0)
+                        && self.st.music_clicks.timing_attempts < 2;
+                    if timing {
+                        self.st.music_clicks.timing_attempts += 1;
+                    }
+                    let _ = self.to.media.send(media::Cmd::Cloud(target, if timing { Control::Timeline } else { Control::Read }));
                 }
             }
             Tick::Windows => {
@@ -1424,12 +1437,12 @@ impl App {
             return;
         }
         if code == FLASH {
-            if h != self.st.active {
-                let path = self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).or_else(|| util::process_path(wins::pid(util::hwnd(h))));
+            if h != wins::foreground() {
+                let path = self.st.wins.iter().find(|w| w.hwnd == h && !w.exe.is_empty()).map(|w| w.exe.clone()).or_else(|| util::process_path(wins::pid(util::hwnd(h))));
                 if let Some(path) = path {
                     self.flash_tray(&path);
                     if crate::wecom::client(&path) && (self.st.cfg.home.notifications || self.st.cfg.alerts.in_pill) {
-                        self.wecom_alert(path);
+                        self.wecom_alert(path, crate::wecom::Source::Taskbar);
                     }
                 }
             }
@@ -1629,14 +1642,24 @@ impl App {
                     }
                 }
             }
-            if self.st.wins.iter().any(|w| w.hwnd == h && crate::wecom::client(&w.exe)) {
-                self.wecom = Default::default();
+            let chat = self.wecom_front(h);
+            self.wecom.focus(chat, Instant::now());
+            if chat {
                 self.clear_wecom();
             }
             self.dirty |= topic::APPS;
         }
         // The time goes to the browser, not to a profile that may be gone tomorrow.
         self.used.0 = self.st.owner.get(&h).map(|id| self.st.profile(id).map_or(id, |p| &p.app).clone()).unwrap_or_default();
+    }
+
+    fn sync_caption(&mut self) {
+        let available = self.st.caption_source().is_some() || (self.st.cloud.is_some() && self.st.music_clicks.pending.is_some());
+        if available != self.st.caption_available {
+            self.st.caption_available = available;
+            let _ = self.to.media.send(media::Cmd::Caption(available));
+            self.dirty |= topic::MEDIA;
+        }
     }
 
     fn track(&mut self, t: Option<media::Track>) {
@@ -1680,7 +1703,7 @@ impl App {
             Msg::Key(k) => self.key(k),
             Msg::Cloud(r) => {
                 use os::cloudmusic::Control;
-                if st.cloud != Some(r.target) || (r.key == Control::Read && st.music_clicks.outdated(r.sent)) {
+                if st.cloud != Some(r.target) || (matches!(r.key, Control::Read | Control::Timeline) && st.music_clicks.outdated(r.sent)) {
                     return;
                 }
                 let Some(t) = st.track.as_mut().filter(|t| t.sources == 0) else { return };
@@ -1695,23 +1718,40 @@ impl App {
                     self.after(Tick::Windows, 100);
                     return;
                 }
+                let mut changed = false;
                 if let Some(playing) = r.playing {
                     if t.playing != playing {
+                        t.position = t.now();
+                        t.at = Instant::now();
                         t.playing = playing;
-                        self.dirty |= topic::MEDIA;
+                        changed = true;
                     }
                 }
-                if r.key != Control::Read {
-                    self.later(Tick::Cloud, 1800);
+                if let Some(time) = r.timing.filter(|m| st.cfg.pill.cloud_progress && m.title == t.title && m.artist == t.artist && t.duration == 0.0) {
+                    t.duration = time.duration;
+                    t.position = time.position;
+                    t.at = Instant::now();
+                    changed = true;
+                }
+                let retry = r.key == Control::Timeline && t.duration == 0.0 && st.music_clicks.timing_attempts < 2;
+                if changed {
+                    self.dirty |= topic::MEDIA;
+                    self.lyrics();
+                }
+                if retry || !matches!(r.key, Control::Read | Control::Timeline) {
+                    self.after(Tick::Cloud, 1800);
                 }
             }
             Msg::Players(players) => {
-                st.players = players;
+                st.players = players.visible;
+                st.media_apps = players.apps;
+                st.has_sessions = players.occupied;
                 if st.refresh_caption() {
-                    self.dirty |= topic::MEDIA;
                     self.after(Tick::Cloud, 250);
+                    self.lyrics();
                 }
-                self.dirty |= topic::PLAYERS;
+                self.sync_caption();
+                self.dirty |= topic::PLAYERS | topic::MEDIA;
             }
             Msg::Track(t) => {
                 if st.between_songs(t.as_ref(), self.shown.panel.is_some() || st.keys.is_some()) {
@@ -2367,7 +2407,7 @@ impl App {
         if s.edge.upright() {
             return matches!(what, Pill::Media | Pill::Timer | Pill::Next(..) | Pill::Agents).then(|| (s.m.id, bar::pill_width(&self.st, &self.gfx.shared, s.ctx)));
         }
-        (self.st.cfg.pill.keys && what == Pill::Media).then_some((s.m.id, f.rect.w))
+        (self.st.cfg.pill.keys && what == Pill::Media && !(self.st.cloud.is_some() && self.st.has_sessions)).then_some((s.m.id, f.rect.w))
     }
     /// Its keys come when the pointer rests there, not when it passes by, and go with it.
     pub fn media_keys(&mut self) {
@@ -2606,7 +2646,9 @@ impl App {
         if self.st.refresh_caption() {
             self.dirty |= topic::MEDIA;
             self.after(Tick::Cloud, 350);
+            self.lyrics();
         }
+        self.sync_caption();
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
@@ -3171,7 +3213,6 @@ impl App {
             notify::Event::All(mut v, new) => {
                 self.st.notes_denied = false;
                 if v.iter().any(|n| new.contains(&n.id) && crate::wecom::native(n)) {
-                    self.wecom.signal(Instant::now());
                     self.clear_wecom();
                 } else if let Some(n) = self.st.notes.iter().find(|n| crate::wecom::local(n)) {
                     v.insert(0, n.clone());
@@ -3228,7 +3269,6 @@ impl App {
         if [Maker::T3, Maker::Copilot].iter().any(|m| self.st.cfg.alerts.of(*m) != Agents::Off && self.st.app_by(*m).is_some_and(|a| a.id == self.st.sender(&n))) {
             return;
         }
-        let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
         if self.st.cfg.alerts.codes {
             if let Some(d) = smooth_core::codes::find(&format!("{}\n{}", n.title, n.body)) {
                 let from = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
@@ -3242,11 +3282,26 @@ impl App {
                 return;
             }
         }
-        if self.st.cfg.alerts.in_pill && !self.quiet() {
-            self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
-            self.st.told_on = self.teller();
-            self.dirty |= topic::NOTES;
+        self.show_toast(n);
+    }
+    fn show_toast(&mut self, n: notify::Note) {
+        if !self.st.cfg.alerts.in_pill || self.quiet() {
+            return;
         }
+        let now = Instant::now();
+        let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
+        self.st.told_on = self.teller();
+        if crate::wecom::native(&n) || n.tray.as_ref().and_then(|i| i.exe.as_deref()).is_some_and(crate::wecom::client) {
+            let visible = self.screens.iter().any(|s| {
+                let full = if self.game { taken(&self.covered, s.m.id) } else { self.covered.contains(&s.m.id) };
+                self.st.tells(s.m.id) && (!full || self.st.cfg.alerts.over_full)
+            });
+            if visible {
+                self.wecom.shown(now);
+            }
+        }
+        self.st.toast = Some(Toast { note: n, until: now + secs, to: To::Sender });
+        self.dirty |= topic::NOTES;
     }
     /// Whoever only flashes says nothing, but can be named.
     fn flashes(&mut self, id: &str) {
@@ -3418,7 +3473,7 @@ impl App {
             tray::Event::Icons(mut v) => {
                 if self.st.cfg.home.notifications || self.st.cfg.alerts.in_pill {
                     if let Some(path) = self.wecom.tray(&self.st.tray, &v, Instant::now()) {
-                        self.wecom_alert(path);
+                        self.wecom_alert(path, crate::wecom::Source::Tray);
                     }
                 }
                 // Stop the fallback as soon as the client provides its own blank frame.
@@ -3457,7 +3512,6 @@ impl App {
             tray::Event::Balloon { hwnd, title, body, icon } => {
                 let exe = self.st.tray.iter().find(|i| i.hwnd == hwnd).and_then(|i| util::process_path(tray::owner_pid(i))).unwrap_or_default();
                 if crate::wecom::client(&exe) {
-                    self.wecom.signal(Instant::now());
                     self.clear_wecom();
                 }
                 // Its icon may be one from before we started, which nobody told us about.
@@ -3750,9 +3804,9 @@ impl App {
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
         }
-        if was.pill.quiet != now.pill.quiet {
-            media::quiet(&now.pill.quiet);
-            let _ = self.to.media.send(media::Cmd::Sessions);
+        if was.pill.quiet != now.pill.quiet || was.pill.videos != now.pill.videos || was.pill.prefer_cloud != now.pill.prefer_cloud {
+            media::configure(&now.pill);
+            let _ = self.to.media.send(if was.pill.prefer_cloud != now.pill.prefer_cloud { media::Cmd::Automatic } else { media::Cmd::Sessions });
         }
         if was.alerts.downloads != now.alerts.downloads {
             os::downloads::stop();
@@ -3804,8 +3858,20 @@ impl App {
         if Maker::ALL.iter().any(|m| was.alerts.of(*m) != now.alerts.of(*m)) {
             self.after(Tick::Agents, 0);
         }
-        if was.home.media != now.home.media && self.st.refresh_caption() {
-            self.after(Tick::Cloud, 0);
+        if was.home.media != now.home.media || was.pill != now.pill {
+            self.st.refresh_caption();
+            self.sync_caption();
+            if let Some(t) = self.st.track.as_mut().filter(|t| t.sources == 0) {
+                if was.pill.cloud_progress != now.pill.cloud_progress {
+                    self.st.music_clicks.timing_attempts = 0;
+                }
+                if !now.pill.cloud_progress {
+                    t.position = 0.0;
+                    t.duration = 0.0;
+                }
+                self.after(Tick::Cloud, 0);
+            }
+            self.lyrics();
             self.dirty |= topic::MEDIA;
         }
         if was.ai != now.ai {

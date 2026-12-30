@@ -137,6 +137,7 @@ pub enum Page {
     Bar,
     /// What the islands are and show.
     Islands,
+    Music,
     /// Their icons on the bar, their windows and the switching between them.
     Apps,
     Home,
@@ -150,8 +151,23 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 14] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 15] = [
+        Page::General,
+        Page::Look,
+        Page::Bar,
+        Page::Islands,
+        Page::Music,
+        Page::Apps,
+        Page::Home,
+        Page::Quick,
+        Page::Search,
+        Page::Alerts,
+        Page::Keys,
+        Page::Ai,
+        Page::Feeds,
+        Page::Privacy,
+        Page::About,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -664,6 +680,9 @@ pub struct State {
     pub cloud: Option<os::cloudmusic::Target>,
     pub music_clicks: MusicClicks,
     pub players: Vec<os::media::Player>,
+    pub media_apps: Vec<String>,
+    pub has_sessions: bool,
+    pub caption_available: bool,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
@@ -891,6 +910,9 @@ impl State {
             cloud: None,
             music_clicks: Default::default(),
             players: vec![],
+            media_apps: vec![],
+            has_sessions: false,
+            caption_available: false,
             cover: None,
             levels: Default::default(),
             sound: Default::default(),

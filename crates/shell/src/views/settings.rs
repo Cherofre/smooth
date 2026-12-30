@@ -27,6 +27,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Look => (g::BRUSH, tr("Appearance")),
         Page::Bar => (g::BAR, tr("Bar")),
         Page::Islands => (g::ISLANDS, tr("Islands")),
+        Page::Music => (g::HEADPHONES, tr("Music")),
         Page::Apps => (g::APPS, tr("Apps and windows")),
         Page::Home => (g::HOME, tr("Home panel")),
         Page::Quick => (g::SLIDERS, tr("Quick settings")),
@@ -404,6 +405,14 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "pill.at_rest",
             "pill.brightness",
             "pill.changes",
+        ],
+        Page::Music => &[
+            "pill.videos",
+            "pill.cloudmusic",
+            "pill.prefer_cloud",
+            "pill.cloud_progress",
+            "home.media",
+            "home.floating_music",
             "pill.music",
             "pill.keys",
             "pill.progress",
@@ -433,20 +442,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "switcher.by_click",
             "switcher.this_screen",
         ],
-        Page::Home => &[
-            "home.media",
-            "home.floating_music",
-            "home.timer",
-            "home.stash",
-            "home.todo",
-            "home.notifications",
-            "home.calendar",
-            "home.focus_minutes",
-            "home.break_minutes",
-            "home.timers",
-            "home.remind_minutes",
-            "home.ring",
-        ],
+        Page::Home => &["home.timer", "home.stash", "home.todo", "home.notifications", "home.calendar", "home.focus_minutes", "home.break_minutes", "home.timers", "home.remind_minutes", "home.ring"],
         Page::Quick => &["quick.tiles", "quick.percent", "quick.all_screens", "quick.chime", "quick.drives"],
         Page::Search => &[
             "search.engine",
@@ -511,6 +507,7 @@ fn page_rows(l: &mut List, p: Page) {
         Page::Look => look(l),
         Page::Bar => bar(l),
         Page::Islands => islands(l),
+        Page::Music => music(l),
         Page::Apps => apps(l),
         Page::Home => home(l),
         Page::Quick => quick(l),
@@ -889,28 +886,50 @@ fn pill(l: &mut List) {
         AtRest::Weather if cfg.weather.town.is_none() => l.button(tr("Town"), tr("Weather comes from Open-Meteo once you choose one"), tr("Choose"), Act::Open(What::Settings(Page::Feeds))),
         _ => {}
     }
-    l.toggle(tr("Music"), tr("What plays is listed below, so that you can leave it out"), cfg.pill.music, |c| c.pill.music ^= true);
-    if cfg.pill.music {
-        let mut all: Vec<&String> = cfg.pill.quiet.iter().chain(st.players.iter().map(|p| &p.app)).collect();
-        all.sort();
-        all.dedup();
-        for app in all {
-            let (on, app) = (!cfg.pill.quiet.contains(app), app.clone());
-            let title = tr("Music from {}").replace("{}", &super::home::player_name(st, &app));
-            l.switch(&title, "", on, Act::Set(Rc::new(move |c| if on { c.pill.quiet.push(app.clone()) } else { c.pill.quiet.retain(|q| *q != app) })));
-        }
-        l.toggle(tr("Show new songs in the pill"), tr("For a moment, also while it shows something else"), cfg.home.new_songs, |c| c.home.new_songs ^= true);
+    if st.bright.is_some() {
+        l.toggle(tr("Brightness"), tr("The pill shows it instead of the Windows bubble"), cfg.pill.brightness, |c| c.pill.brightness ^= true);
     }
+    l.toggle(tr("Small changes"), tr("Caps Lock, Num Lock and another sound output show for a moment"), cfg.pill.changes, |c| c.pill.changes ^= true);
+}
+
+fn music(l: &mut List) {
+    use super::music_text::label;
+    let st = l.ui.st;
+    let cfg = &st.cfg;
+    l.section(label("Media sources"));
+    l.toggle(label("Show videos"), label("Applies to sessions that Windows identifies as video"), cfg.pill.videos, |c| c.pill.videos ^= true);
+    use smooth_platform::media::{known_source, source_id};
+    let mut all: Vec<&str> = cfg.pill.quiet.iter().chain(&st.media_apps).chain(st.players.iter().map(|p| &p.app)).map(|app| source_id(app)).collect();
+    all.extend(st.apps.iter().map(|a| a.id.as_str()).filter(|id| known_source(id).is_some()));
+    all.sort_by_cached_key(|app| app.to_ascii_lowercase());
+    all.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    for id in all {
+        let app = id.to_owned();
+        let on = !cfg.pill.quiet.iter().any(|s| source_id(s).eq_ignore_ascii_case(&app));
+        let name = known_source(id).map_or_else(|| super::home::player_name(st, id), |name| label(name).to_owned());
+        l.switch(&name, "", on, Act::Set(Rc::new(move |c| if on { c.pill.quiet.push(app.clone()) } else { c.pill.quiet.retain(|q| !source_id(q).eq_ignore_ascii_case(&app)) })));
+    }
+    l.note(label("Other apps appear when they play. A browser switch applies to all its sites."));
+    l.section(label("NetEase Cloud Music"));
+    l.toggle(label("Recognize the desktop player"), label("Use the window title when Windows has no NetEase session"), cfg.pill.cloudmusic, |c| c.pill.cloudmusic ^= true);
+    if cfg.pill.cloudmusic {
+        l.toggle(label("Prefer NetEase Cloud Music"), label("You can still choose another player on the music card"), cfg.pill.prefer_cloud, |c| c.pill.prefer_cloud ^= true);
+        l.toggle(label("Estimate progress"), label("Use the last local start time and duration. Seeking can shift lyrics."), cfg.pill.cloud_progress, |c| c.pill.cloud_progress ^= true);
+    }
+    l.section(tr("Pill"));
+    l.toggle(label("Show music in the pill"), "", cfg.pill.music, |c| c.pill.music ^= true);
     if cfg.pill.music {
+        l.toggle(tr("Show new songs in the pill"), tr("For a moment, also while it shows something else"), cfg.home.new_songs, |c| c.home.new_songs ^= true);
         l.toggle(tr("Keys for the music"), tr("Previous, pause and next while you point at the pill"), cfg.pill.keys, |c| c.pill.keys ^= true);
         l.toggle(tr("How far the song is"), tr("A thin line at the bottom of the pill"), cfg.pill.progress, |c| c.pill.progress ^= true);
         l.toggle(tr("The player on its own"), tr("A click on the music opens only the player instead of all of Home"), cfg.pill.player, |c| c.pill.player ^= true);
         l.toggle(tr("Lyrics"), tr("Title and artist of what plays go to lrclib.net"), cfg.pill.lyrics, |c| c.pill.lyrics ^= true);
     }
-    if st.bright.is_some() {
-        l.toggle(tr("Brightness"), tr("The pill shows it instead of the Windows bubble"), cfg.pill.brightness, |c| c.pill.brightness ^= true);
+    l.section(tr("Home panel"));
+    l.toggle(label("Show the music card"), "", cfg.home.media, |c| c.home.media ^= true);
+    if cfg.home.media {
+        l.toggle(tr("Floating music player"), tr("Drag the song title to move it"), cfg.home.floating_music, |c| c.home.floating_music ^= true);
     }
-    l.toggle(tr("Small changes"), tr("Caps Lock, Num Lock and another sound output show for a moment"), cfg.pill.changes, |c| c.pill.changes ^= true);
 }
 
 fn apps(l: &mut List) {
@@ -985,10 +1004,6 @@ fn home(l: &mut List) {
     let st = l.ui.st;
     let cfg = &st.cfg;
     l.section(tr("What the pill opens"));
-    l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
-    if cfg.home.media {
-        l.toggle(tr("Floating music player"), tr("Drag the song title to move it"), cfg.home.floating_music, |c| c.home.floating_music ^= true);
-    }
     l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
     l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
     l.toggle(tr("To do"), "", cfg.home.todo, |c| c.home.todo ^= true);
@@ -1436,6 +1451,17 @@ fn short_url(u: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn music_page_resets_filters_without_losing_per_app_choices() {
+        let mut cfg = Config::default();
+        assert!(cfg.pill.videos && cfg.pill.quiet.is_empty());
+        cfg.pill.videos = false;
+        cfg.pill.cloudmusic = false;
+        cfg.pill.quiet.push("BiliBiliPC".into());
+        let reset = cfg.reset(&reset(Page::Music).1);
+        assert!(reset.pill.videos && reset.pill.cloudmusic);
+        assert_eq!(reset.pill.quiet, ["BiliBiliPC"]);
+    }
     #[test]
     fn every_setting_is_on_one_page_or_stays_when_all_start_over() {
         // What people have put together themselves, or what is not on a page at all.

@@ -1,6 +1,8 @@
 //! Local WeCom reminders and tray attention feedback.
 use super::App;
 use crate::views::topic;
+use crate::wecom::Source;
+use smooth_platform::wins;
 use std::time::{Duration, Instant};
 
 impl App {
@@ -12,12 +14,30 @@ impl App {
         self.dirty |= topic::NOTES;
     }
 
-    pub(super) fn wecom_alert(&mut self, exe: String) {
-        if !self.wecom.signal(Instant::now()) || self.st.wins.iter().any(|w| w.hwnd == self.st.active && !w.minimized && crate::wecom::client(&w.exe)) {
+    pub(super) fn wecom_front(&self, front: isize) -> bool {
+        if front == 0 {
+            return false;
+        }
+        if let Some(w) = self.st.wins.iter().find(|w| w.hwnd == front) {
+            return crate::wecom::client(&w.exe);
+        }
+        let h = smooth_platform::util::hwnd(front);
+        wins::class(h) == "WeWorkWindow" && smooth_platform::util::process_path(wins::pid(h)).is_some_and(|exe| crate::wecom::client(&exe))
+    }
+
+    pub(super) fn wecom_alert(&mut self, exe: String, source: Source) {
+        // A shell activation message can still be queued when the first flash arrives.
+        let front = wins::root_owner(wins::foreground());
+        let chat = self.wecom_front(front);
+        self.wecom.focus(chat, Instant::now());
+        if chat {
+            return;
+        }
+        if !self.wecom.begins(source, Instant::now()) {
             return;
         }
         let id = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe)).map_or_else(|| exe.clone(), |a| a.id.clone());
-        if self.st.cfg.alerts.muted.iter().any(|m| m.eq_ignore_ascii_case(&id) || m.eq_ignore_ascii_case(&exe) || crate::wecom::client(m)) {
+        if self.st.cfg.alerts.muted.iter().chain(&self.st.cfg.alerts.no_flash).any(|m| m.eq_ignore_ascii_case(&id) || m.eq_ignore_ascii_case(&exe) || crate::wecom::client(m)) {
             return;
         }
         let n = crate::wecom::note(id);
@@ -26,7 +46,8 @@ impl App {
             self.st.notes.insert(0, n.clone());
             self.dirty |= topic::NOTES;
         }
-        self.toast(n);
+        // The local hint always has identical text. Its burst filter replaces text deduplication.
+        self.show_toast(n);
     }
 
     /// A taskbar attention request can arrive without an animated tray icon.

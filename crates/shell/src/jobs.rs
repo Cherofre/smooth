@@ -48,7 +48,7 @@ pub enum Msg {
     Key(os::keys::Key),
     Cloud(os::cloudmusic::Reply),
     Track(Option<os::media::Track>),
-    Players(Vec<os::media::Player>),
+    Players(os::media::Players),
     /// Recordings of the song with that key; `None` if nobody answered.
     Songs(String, Option<Vec<Song>>),
     Levels([f32; os::audio::BANDS]),

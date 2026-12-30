@@ -23,16 +23,54 @@ pub fn note(aumid: String) -> Note {
     Note { id: ID, app: NAME.into(), aumid, title: NAME.into(), body: "有新提醒，点击查看".into(), at: util::now(), face: None, click: None, source: None, tray: None, asks: false }
 }
 
+#[derive(Clone, Copy)]
+pub enum Source {
+    Taskbar,
+    Tray,
+}
+
 #[derive(Default)]
 pub struct Signals {
     frame: Option<(isize, u32, Instant, Arc<Pixels>)>,
-    last: Option<Instant>,
+    taskbar: Option<Instant>,
+    tray_blink: Option<Instant>,
+    shown: Option<Instant>,
+    focused: bool,
+    left: Option<Instant>,
 }
 
 impl Signals {
-    // Repeated flashes extend the same burst, even after dismissing the hint.
-    pub fn signal(&mut self, now: Instant) -> bool {
-        self.last.replace(now).is_none_or(|t| now.duration_since(t) >= Duration::from_secs(8))
+    // Returning to the chat clears the old reminder. When it goes back to
+    // the tray its icon can resume flashing for the *old* unread messages.
+    pub fn focus(&mut self, front: bool, now: Instant) {
+        if self.focused != front {
+            *self = Self { focused: front, left: (!front).then_some(now), ..Default::default() };
+        }
+    }
+
+    // An unread tray icon can blink for hours. Only join frames from the same
+    // source. A new taskbar burst must still get through (and vice versa).
+    pub fn begins(&mut self, source: Source, now: Instant) -> bool {
+        // A shell redraw can coincide with minimizing. Do not latch that
+        // one frame as a burst: a following flash can still signal a message.
+        if matches!(source, Source::Taskbar) && self.left.is_some_and(|t| now.duration_since(t) < Duration::from_millis(350)) {
+            return false;
+        }
+        let last = match source {
+            Source::Taskbar => &mut self.taskbar,
+            Source::Tray => &mut self.tray_blink,
+        };
+        let first = last.replace(now).is_none_or(|t| now.duration_since(t) >= smooth_core::blink::REST);
+        // Consume the whole resumed tray animation, never a new taskbar request.
+        if matches!(source, Source::Tray) && self.left.is_some_and(|t| now.duration_since(t) < smooth_core::blink::REST) {
+            return false;
+        }
+        first && self.shown.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(8))
+    }
+
+    // The shared cooldown runs from a displayed alert, never the last animation frame.
+    pub fn shown(&mut self, now: Instant) {
+        self.shown = Some(now);
     }
 
     pub fn tray(&mut self, old: &[tray::Icon], icons: &[tray::Icon], now: Instant) -> Option<String> {
@@ -116,19 +154,71 @@ mod tests {
         let mut events = Signals::default();
         let now = Instant::now();
         assert!(events.tray(std::slice::from_ref(&a), std::slice::from_ref(&b), now).is_some());
-        assert!(events.signal(now));
+        assert!(events.begins(Source::Tray, now));
+        events.shown(now);
         assert!(events.tray(&[b], &[a], now).is_some());
-        assert!(!events.signal(now + Duration::from_millis(400)));
+        assert!(!events.begins(Source::Tray, now + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn returning_to_tray_does_not_repeat_unread_alerts() {
+        let mut s = Signals::default();
+        let time = Instant::now();
+        let at = |ms| time + Duration::from_millis(ms);
+        s.focus(true, time);
+        s.focus(false, at(50));
+        assert!(!s.begins(Source::Taskbar, at(120)));
+        for i in 1..=12 {
+            assert!(!s.begins(Source::Tray, at(i * 500)));
+            if i == 1 {
+                assert!(s.begins(Source::Taskbar, at(501)));
+            }
+        }
+        assert!(s.begins(Source::Tray, at(9000)));
     }
 
     #[test]
     fn one_alert_per_burst() {
         let mut s = Signals::default();
         let now = Instant::now();
-        assert!(s.signal(now));
+        assert!(s.begins(Source::Taskbar, now));
+        s.shown(now);
         for i in 1..30 {
-            assert!(!s.signal(now + Duration::from_secs(i)));
+            assert!(!s.begins(Source::Taskbar, now + Duration::from_secs(i)));
         }
-        assert!(s.signal(now + Duration::from_secs(40)));
+        assert!(s.begins(Source::Taskbar, now + Duration::from_secs(40)));
+    }
+
+    #[test]
+    fn an_unread_tray_icon_cannot_swallow_later_taskbar_bursts() {
+        let mut s = Signals::default();
+        let start = Instant::now();
+        let mut shown = Vec::new();
+        for ms in (0..=57_000).step_by(500) {
+            let now = start + Duration::from_millis(ms);
+            let flash = ms % 1000 == 0 && matches!(ms / 1000, 0..=3 | 12..=19 | 57);
+            for source in [Some(Source::Tray), flash.then_some(Source::Taskbar)].into_iter().flatten() {
+                if s.begins(source, now) {
+                    s.shown(now);
+                    shown.push(ms);
+                }
+            }
+        }
+        assert_eq!(shown, [0, 12_000, 57_000]);
+    }
+
+    #[test]
+    fn only_a_delivered_alert_starts_the_shared_cooldown() {
+        let mut s = Signals::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(s.begins(Source::Tray, start)); // Quiet, never displayed.
+        assert!(s.begins(Source::Taskbar, at(100)));
+        s.shown(at(100));
+        assert!(!s.begins(Source::Tray, at(7000)));
+        assert!(s.begins(Source::Taskbar, at(8100)));
+        s.shown(at(9000)); // Native notification.
+        assert!(!s.begins(Source::Tray, at(12_000)));
+        assert!(s.begins(Source::Tray, at(17_000)));
     }
 }

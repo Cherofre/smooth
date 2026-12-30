@@ -316,7 +316,7 @@ impl App {
 
             Act::Media(c) => {
                 if let media::Cmd::Cloud(target, _) = c {
-                    if self.st.cloud != Some(target) || !self.st.players.is_empty() {
+                    if self.st.cloud != Some(target) || self.st.has_sessions {
                         return;
                     }
                 }

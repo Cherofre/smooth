@@ -4,6 +4,7 @@ pub mod clips;
 pub mod home;
 pub mod marks;
 pub mod menu;
+mod music_text;
 pub mod note;
 pub mod quick;
 pub mod settings;

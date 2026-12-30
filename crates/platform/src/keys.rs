@@ -484,7 +484,7 @@ fn transport_key(cmd: crate::cloudmusic::Control) -> Option<VIRTUAL_KEY> {
         Previous => Some(VK_MEDIA_PREV_TRACK),
         Toggle => Some(VK_MEDIA_PLAY_PAUSE),
         Next => Some(VK_MEDIA_NEXT_TRACK),
-        Read => None,
+        Read | Timeline => None,
     }
 }
 

@@ -543,6 +543,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "welcome1" => What::Welcome(1),
         "welcome2" => What::Welcome(2),
         _ => match name.split_once('-') {
+            Some(("settings", "music")) => {
+                st.media_apps = ["BiliBiliPC", "Chrome", "MSEdge", "308046B0AF4A39CB", "Tencent.QQBrowser.Default"].map(String::from).to_vec();
+                What::Settings(Page::Music)
+            }
             Some(("settings", "pill")) => {
                 (st.cfg.pill.at_rest, st.cfg.pill.words) = (AtRest::Words, "Back at two".into());
                 st.bright = Some(70);

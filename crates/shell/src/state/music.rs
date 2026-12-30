@@ -12,6 +12,7 @@ pub struct MusicClicks {
     pub pending: Option<os::media::Cmd>,
     skip: Option<Instant>,
     toggle: Option<Instant>,
+    pub timing_attempts: u8,
 }
 
 impl MusicClicks {
@@ -107,6 +108,8 @@ fn detached_player_frees_the_pill_until_unpinned() {
     }
     st.cfg.home.media = false;
     assert!(!st.floating_music());
+    assert!(!st.refresh_caption(), "the pill is independent of Home");
+    st.cfg.pill.music = false;
     assert!(st.refresh_caption());
     assert!(st.track.is_none());
 }
@@ -165,24 +168,35 @@ fn cloud_caption_requires_the_right_exe_and_a_song() {
 }
 
 impl State {
+    pub fn caption_source(&self) -> Option<(&String, &str, &str, os::cloudmusic::Target)> {
+        if !self.cfg.pill.cloudmusic || !(self.cfg.home.media || self.cfg.pill.music) || self.media_apps.iter().any(|id| os::media::netease(id)) {
+            return None;
+        }
+        self.wins.iter().find_map(|w| {
+            let (title, artist) = cloud_caption(&w.exe, &w.title)?;
+            let id = self.owner.get(&w.hwnd).unwrap_or(&w.exe);
+            if self.cfg.pill.quiet.iter().any(|q| q.eq_ignore_ascii_case(id) || q.eq_ignore_ascii_case(&w.exe)) {
+                return None;
+            }
+            Some((id, title, artist, os::cloudmusic::Target { hwnd: w.hwnd, pid: w.pid }))
+        })
+    }
+
     // sources == 0 is reserved for caption metadata. A native session wins.
     pub fn refresh_caption(&mut self) -> bool {
         if self.track.as_ref().is_some_and(|t| t.sources > 0) {
             self.cloud = None;
             return false;
         }
-        let found = if self.cfg.home.media && self.players.is_empty() {
-            self.wins.iter().find_map(|w| {
-                let (title, artist) = cloud_caption(&w.exe, &w.title)?;
-                Some((self.owner.get(&w.hwnd).unwrap_or(&w.exe), title, artist, os::cloudmusic::Target { hwnd: w.hwnd, pid: w.pid }))
-            })
-        } else {
-            None
-        };
+        let found = self.caption_source().map(|(id, title, artist, target)| (id.clone(), title.to_owned(), artist.to_owned(), target));
         let Some((id, title, artist, target)) = found else {
             // Some builds temporarily replace the title with the app name while buffering.
             if let Some(os::media::Cmd::Cloud(target, _)) = self.music_clicks.pending {
-                if self.cfg.home.media && self.players.is_empty() && self.wins.iter().any(|w| (w.hwnd, w.pid) == (target.hwnd, target.pid)) {
+                if self.cfg.pill.cloudmusic
+                    && (self.cfg.home.media || self.cfg.pill.music)
+                    && self.music_clicks.remaining(Instant::now()) > Duration::ZERO
+                    && self.wins.iter().any(|w| (w.hwnd, w.pid) == (target.hwnd, target.pid))
+                {
                     return false;
                 }
             }
@@ -191,14 +205,15 @@ impl State {
             return self.track.take().is_some();
         };
         let same = self.cloud.replace(target) == Some(target);
-        if same && self.track.as_ref().is_some_and(|t| t.app == *id && t.title == title && t.artist == artist) {
+        if same && self.track.as_ref().is_some_and(|t| t.app == id && t.title == title && t.artist == artist) {
             return false;
         }
         self.music_clicks.pending = None;
+        self.music_clicks.timing_attempts = 0;
         self.track = Some(os::media::Track {
-            app: id.clone(),
-            title: title.into(),
-            artist: artist.into(),
+            app: id,
+            title,
+            artist,
             cover: None,
             playing: same && self.track.as_ref().is_some_and(|t| t.playing),
             position: 0.0,
@@ -230,4 +245,20 @@ impl State {
     pub fn floating_music(&self) -> bool {
         self.cfg.home.media && self.cfg.home.floating_music && self.track.is_some()
     }
+}
+
+#[test]
+fn caption_is_a_player_beside_a_browser_but_never_duplicates_netease() {
+    let mut st = State::new(Default::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "zh-cn", accent: None });
+    st.wins.push(os::wins::Win { hwnd: 3, pid: 4, exe: "cloudmusic.exe".into(), title: "A - Artist".into(), aumid: String::new(), minimized: true, monitor: 1 });
+    st.media_apps = vec!["Chrome".into()];
+    st.has_sessions = true;
+    assert!(st.refresh_caption());
+    assert!(st.cloud.is_some());
+    st.media_apps.push("CloudMusic.exe".into());
+    assert!(st.refresh_caption());
+    assert!(st.cloud.is_none());
+    st.media_apps.clear();
+    st.cfg.pill.cloudmusic = false;
+    assert!(st.caption_source().is_none());
 }

@@ -892,6 +892,12 @@ pub struct PillCfg {
     /// Caps Lock, Num Lock and another sound output show for a moment.
     pub changes: bool,
     pub music: bool,
+    /// Include sessions reported as video by Windows.
+    pub videos: bool,
+    /// Allow the local NetEase desktop player without a Windows media session.
+    pub cloudmusic: bool,
+    pub prefer_cloud: bool,
+    pub cloud_progress: bool,
     /// Players whose music it leaves out, by the names Windows has for them.
     pub quiet: Vec<String>,
     /// Keys for the music while it is pointed at.
@@ -1228,7 +1234,22 @@ impl Default for Status {
 }
 impl Default for PillCfg {
     fn default() -> Self {
-        Self { at_rest: AtRest::Greeting, words: String::new(), brightness: true, changes: false, music: true, quiet: vec![], keys: true, progress: false, player: false, lyrics: false }
+        Self {
+            at_rest: AtRest::Greeting,
+            words: String::new(),
+            brightness: true,
+            changes: false,
+            music: true,
+            videos: true,
+            cloudmusic: true,
+            prefer_cloud: false,
+            cloud_progress: true,
+            quiet: vec![],
+            keys: true,
+            progress: false,
+            player: false,
+            lyrics: false,
+        }
     }
 }
 impl Default for Home {

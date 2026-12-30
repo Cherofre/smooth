@@ -69,8 +69,11 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(f64),
-    /// Follow the one in this place.
-    Source(usize),
+    /// Use a stable key so a disappearing player cannot redirect a click.
+    Source(u64),
+    Caption(bool),
+    PickCaption,
+    Automatic,
     Players,
     Preview(u64, Button),
     Cloud(crate::cloudmusic::Target, crate::cloudmusic::Control),
@@ -122,18 +125,22 @@ impl Transport {
         Ok(Self { key, app, session, token })
     }
 
-    fn state(&self) -> Result<Player> {
+    fn state(&self) -> Result<(Player, bool)> {
         let info = self.session.GetPlaybackInfo()?;
         let c = info.Controls()?;
         let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-        Ok(Player {
-            key: self.key,
-            app: self.app.clone(),
-            playing,
-            can_play_pause: c.IsPlayPauseToggleEnabled()? || if playing { c.IsPauseEnabled()? } else { c.IsPlayEnabled()? },
-            can_prev: c.IsPreviousEnabled()?,
-            can_next: c.IsNextEnabled()?,
-        })
+        let video = info.PlaybackType().and_then(|v| v.Value()).is_ok_and(|kind| kind == windows::Media::MediaPlaybackType::Video);
+        Ok((
+            Player {
+                key: self.key,
+                app: self.app.clone(),
+                playing,
+                can_play_pause: c.IsPlayPauseToggleEnabled()? || if playing { c.IsPauseEnabled()? } else { c.IsPlayEnabled()? },
+                can_prev: c.IsPreviousEnabled()?,
+                can_next: c.IsNextEnabled()?,
+            },
+            video,
+        ))
     }
 
     fn press(&self, button: Button) -> Result<()> {
@@ -237,19 +244,78 @@ fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
     }
 }
 
-static QUIET: Mutex<Vec<String>> = Mutex::new(vec![]);
-/// These players only come up when no other one plays. `Cmd::Sessions` makes it count at once.
-pub fn quiet(players: &[String]) {
-    *QUIET.lock().unwrap() = players.to_vec();
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Players {
+    pub visible: Vec<Player>,
+    pub apps: Vec<String>,
+    pub occupied: bool,
 }
-/// Whose music to follow. Windows says who is `current`; if that is a quiet one, whoever plays comes first, or the one `before`.
-fn follow<'a>(current: &'a str, before: &'a str, players: &'a [Player], quiet: &[String]) -> &'a str {
-    let loud = |p: &&Player| !quiet.contains(&p.app);
-    if !quiet.iter().any(|q| q == current) {
-        return current;
+
+#[derive(Clone)]
+struct Filter {
+    quiet: Vec<String>,
+    videos: bool,
+    prefer_cloud: bool,
+}
+static FILTER: Mutex<Filter> = Mutex::new(Filter { quiet: vec![], videos: true, prefer_cloud: false });
+pub fn configure(cfg: &smooth_core::config::PillCfg) {
+    *FILTER.lock().unwrap() = Filter { quiet: cfg.quiet.clone(), videos: cfg.videos, prefer_cloud: cfg.prefer_cloud };
+}
+
+/// Settings and Windows sometimes give a player its executable name and
+/// sometimes its application id. Keep each app on a single switch.
+const SOURCES: &[(&str, &str, &str)] = &[
+    ("BiliBiliPC", "bilibili.exe", "Bilibili"),
+    ("Chrome", "chrome.exe", "Google Chrome"),
+    ("MSEdge", "msedge.exe", "Microsoft Edge"),
+    ("308046B0AF4A39CB", "firefox.exe", "Firefox"),
+    ("Tencent.QQBrowser.Default", "qqbrowser.exe", "QQ Browser"),
+    ("Brave", "brave.exe", "Brave"),
+    ("Vivaldi", "vivaldi.exe", "Vivaldi"),
+    ("OperaStable", "opera.exe", "Opera"),
+];
+
+pub fn source_id(id: &str) -> &str {
+    let exe = id.rsplit(['/', '\\']).next().unwrap_or(id);
+    SOURCES.iter().find(|(key, file, _)| id.eq_ignore_ascii_case(key) || exe.eq_ignore_ascii_case(file)).map_or(id, |s| s.0)
+}
+
+pub fn known_source(id: &str) -> Option<&'static str> {
+    SOURCES.iter().find(|s| s.0.eq_ignore_ascii_case(id)).map(|s| s.2)
+}
+
+pub fn netease(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id.contains("cloudmusic") || id.contains("neteasemusic") || id.contains("网易云音乐")
+}
+
+impl Filter {
+    fn allows(&self, id: &str, video: bool) -> bool {
+        (self.videos || !video) && !self.quiet.iter().any(|q| source_id(q).eq_ignore_ascii_case(source_id(id)))
     }
-    let plays = players.iter().filter(loud).find(|p| p.playing);
-    plays.or_else(|| players.iter().filter(loud).find(|p| p.app == before)).map_or(current, |p| &p.app)
+}
+
+fn choose(players: &[Player], current: Option<usize>, picked: Option<u64>, caption: bool, prefer: bool) -> Option<usize> {
+    if let Some(key) = picked {
+        if let Some(i) = players.iter().position(|p| p.key == key) {
+            return Some(i);
+        }
+    }
+    if prefer {
+        if let Some(i) = players.iter().position(|p| netease(&p.app)) {
+            return Some(i);
+        }
+        if caption {
+            return None;
+        }
+    }
+    current.filter(|&i| players.get(i).is_some_and(|p| p.playing)).or_else(|| players.iter().position(|p| p.playing)).or_else(|| {
+        if caption {
+            None
+        } else {
+            current.or_else(|| (!players.is_empty()).then_some(0))
+        }
+    })
 }
 
 struct Watch {
@@ -321,7 +387,7 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), all: &[Sessio
     })
 }
 
-pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cloud: Post<crate::cloudmusic::Reply>) -> Remote {
+pub fn start(post: Post<Option<Track>>, post_players: Post<Players>, post_cloud: Post<crate::cloudmusic::Reply>) -> Remote {
     let (tx, rx) = channel();
     let tx = Remote(tx);
     let own = tx.clone();
@@ -338,23 +404,26 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cl
             Ok(())
         }));
         let mut watch: Option<Watch> = None;
-        let mut picked: Option<(Session, String)> = None;
+        let mut picked = None;
+        let (mut caption, mut picked_caption) = (false, false);
         let mut song = (String::new(), String::new(), None);
         // Has a missing cover been asked for a second time?
         let mut again = false;
         let mut last: Option<Track> = None;
         let (mut news, mut wish, mut sent) = (News { sessions: true, ..Default::default() }, None, Instant::now());
         let mut transports = Vec::new();
-        let mut players = Vec::new();
+        let mut players = Players::default();
         let mut sequence = 0;
         let mut all: Vec<Session> = vec![];
+        let mut occupied = false;
         loop {
             if news.sessions {
-                all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
+                let raw: Vec<Session> = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
+                occupied = !raw.is_empty();
                 // Windows also says so when only the current player changes: a session that is still there keeps its key
                 // and its subscription. A stale preview click must never control a replacement session.
                 let mut old = std::mem::take(&mut transports);
-                transports = all
+                transports = raw
                     .iter()
                     .filter_map(|s| match old.iter().position(|t: &Transport| t.session == *s) {
                         Some(i) => Some(old.swap_remove(i)),
@@ -368,43 +437,57 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cl
             if let Some(Cmd::Cloud(target, key)) = wish {
                 post_cloud(crate::cloudmusic::dispatch(&m, target, key, sent));
             }
-            if let Some(Cmd::Preview(key, button)) = wish {
-                if let Some(p) = transports.iter().find(|p| p.key == key) {
-                    let _ = p.press(button);
+            let select = matches!(wish, Some(Cmd::Source(_) | Cmd::PickCaption | Cmd::Caption(_) | Cmd::Automatic));
+            if news.sessions || news.players || news.song || select {
+                let filter = FILTER.lock().unwrap().clone();
+                let mut next = Players { occupied, ..Default::default() };
+                all.clear();
+                for transport in &transports {
+                    next.apps.push(transport.app.clone());
+                    if let Ok((player, video)) = transport.state() {
+                        if filter.allows(&player.app, video) {
+                            next.visible.push(player);
+                            all.push(transport.session.clone());
+                        }
+                    }
                 }
-            }
-            if news.sessions || news.players {
-                let next: Vec<_> = transports.iter().filter_map(|p| p.state().ok()).collect();
                 if players != next {
                     players = next;
                     post_players(players.clone());
                 }
-            }
-            let other = match wish {
-                Some(Cmd::Source(i)) => all.get(i).map(|s| (s.clone(), name(s))),
-                _ => None,
-            };
-            let turn = other.is_some();
-            picked = other.or(picked);
-            let quiet = QUIET.lock().unwrap().clone();
-            if news.sessions || turn || watch.is_none() || news.players && !quiet.is_empty() {
-                let of = |app: &str| all.iter().find(|s| name(s) == app).cloned();
-                let before = watch.as_ref().map(|w| name(&w.session)).unwrap_or_default();
-                let chosen = picked.as_ref().and_then(|(s, app)| Some(all[place(&all, s, app, name)?].clone())).or_else(|| {
-                    let current = m.GetCurrentSession().ok()?;
-                    let id = name(&current);
-                    let app = follow(&id, &before, &players, &quiet);
-                    if app == id {
-                        Some(current)
-                    } else {
-                        of(app)
+                match wish {
+                    Some(Cmd::Caption(on)) => {
+                        caption = on;
+                        picked_caption &= on;
                     }
-                });
-                // Without news of sessions they are the ones they were, whatever object Windows hands out for them.
-                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c || !news.sessions && !turn && name(c) == before);
-                if !same {
+                    Some(Cmd::PickCaption) if caption => {
+                        picked_caption = true;
+                        picked = None;
+                    }
+                    Some(Cmd::Source(key)) if players.visible.iter().any(|p| p.key == key) => {
+                        picked_caption = false;
+                        picked = Some(key);
+                    }
+                    Some(Cmd::Automatic) => {
+                        picked_caption = false;
+                        picked = None;
+                    }
+                    _ => {}
+                }
+                picked = picked.filter(|key| players.visible.iter().any(|p| p.key == *key));
+                let current = m.GetCurrentSession().ok().and_then(|c| place(&all, &c, &name(&c), name));
+                let index = if picked_caption { None } else { choose(&players.visible, current, picked, caption, filter.prefer_cloud) };
+                let chosen = index.and_then(|i| all.get(i)).cloned();
+                if watch.as_ref().map(|w| &w.session) != chosen.as_ref() {
                     watch = chosen.and_then(|c| Watch::new(c, &own).ok());
+                    song = Default::default();
+                    again = false;
                     news.song = true;
+                }
+            }
+            if let Some(Cmd::Preview(key, button)) = wish {
+                if let Some(p) = transports.iter().find(|p| p.key == key && players.visible.iter().any(|v| v.key == key)) {
+                    let _ = p.press(button);
                 }
             }
             if let Some(w) = &watch {
@@ -463,17 +546,32 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>, post_cl
 mod tests {
     use super::*;
     #[test]
-    fn a_quiet_player_leaves_the_place_to_another() {
-        let player = |app: &str, playing| Player { key: 0, app: app.into(), playing, can_play_pause: true, can_prev: true, can_next: true };
-        let quiet = ["video".to_string()];
-        let both = [player("video", true), player("songs", true)];
-        assert_eq!(follow("video", "", &both, &[]), "video");
-        assert_eq!(follow("video", "", &both, &quiet), "songs");
-        assert_eq!(follow("songs", "", &both, &quiet), "songs");
-        // Paused, it stays until something else plays.
-        let paused = [player("video", true), player("songs", false), player("radio", false)];
-        assert_eq!(follow("video", "songs", &paused, &quiet), "songs");
-        assert_eq!(follow("video", "", &paused, &quiet), "video");
+    fn hidden_sources_stay_out_of_the_player_list() {
+        let mut f = Filter { quiet: vec![], videos: true, prefer_cloud: false };
+        assert!(f.allows("BiliBiliPC", true));
+        f.quiet.push("BiliBiliPC".into());
+        assert!(!f.allows("bilibilipc", false));
+        assert!(!f.allows(r"D:\Apps\Bilibili.exe", false));
+        assert_eq!(source_id("chrome.exe"), "Chrome");
+        assert!(f.allows("Chrome", true));
+        f.videos = false;
+        assert!(!f.allows("Chrome", true));
+        assert!(f.allows("Chrome", false));
+        assert_eq!(known_source("MSEdge"), Some("Microsoft Edge"));
+    }
+    #[test]
+    fn manual_choice_wins_and_paused_browser_yields_to_caption() {
+        let player = |key, app: &str, playing| Player { key, app: app.into(), playing, can_play_pause: true, can_prev: false, can_next: false };
+        let mut all = vec![player(3, "MSEdge", false)];
+        assert_eq!(choose(&all, Some(0), None, true, false), None);
+        assert_eq!(choose(&all, Some(0), Some(3), true, true), Some(0));
+        all[0].playing = true;
+        assert_eq!(choose(&all, Some(0), None, true, false), Some(0));
+        assert_eq!(choose(&all, Some(0), None, true, true), None);
+        all.push(player(9, "CloudMusic.exe", false));
+        assert_eq!(choose(&all, Some(0), None, false, true), Some(1));
+        assert_eq!(choose(&all, Some(0), Some(3), false, true), Some(0));
+        assert_eq!(choose(&[], None, Some(9), false, false), None);
     }
     #[test]
     fn a_player_is_found_by_its_name_only_if_that_is_its_own() {
