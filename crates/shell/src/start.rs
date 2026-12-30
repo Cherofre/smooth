@@ -36,6 +36,11 @@ impl Theirs {
     pub fn closed(&mut self) {
         self.went = self.came.take().map(|t| (Instant::now(), t.elapsed()));
     }
+    /// A delayed native flyout can be the same gesture, or a second request
+    /// after focus stayed with the game. In the latter case never reopen ours.
+    pub fn close_from_game(&self) -> bool {
+        self.ours().is_some_and(|d| d >= Duration::from_millis(150))
+    }
     /// How long ours had been open when theirs came.
     fn ours(&self) -> Option<Duration> {
         self.came.map(|t| t.elapsed()).or(self.went.filter(|w| w.0.elapsed() < JUST_NOW).map(|w| w.1))
@@ -82,6 +87,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_game_request_closes_even_if_the_game_kept_focus() {
+        let mut t = Theirs::default();
+        assert!(!t.close_from_game());
+        t.opened();
+        assert!(!t.close_from_game());
+        t.came = Instant::now().checked_sub(Duration::from_millis(300));
+        assert!(t.close_from_game());
+        t.closed();
+        assert!(t.close_from_game());
+        t.went = None;
+        assert!(!t.close_from_game());
+    }
 
     #[test]
     fn the_key_opens_ours_and_closes_it_again() {

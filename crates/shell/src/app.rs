@@ -2649,6 +2649,12 @@ impl App {
         // Opening underneath Search leaves both menus visible. Wait for Windows
         // to finish dismissing its own flyout before showing anything.
         if wins::dismiss_game_start(native) {
+            if self.theirs.close_from_game() {
+                if self.panel() == Some(&What::Start) && self.before == game {
+                    self.close(false);
+                }
+                return;
+            }
             self.pending_start = Some((game, native));
             self.later(Tick::GameStart, 800);
         }
