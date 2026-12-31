@@ -167,6 +167,105 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             }
             v
         }
+        Menu::MusicCard | Menu::Module(_) => {
+            use super::music_text::label;
+            use smooth_core::config::Island;
+            let mut v = vec![];
+            if let Menu::Module(id) = *m {
+                let key = st.displays.iter().find(|d| d.monitor == ctx.monitor).map(|d| d.key.clone()).unwrap_or_default();
+                let name = label("Float {}").replace("{}", super::settings::island_name(id));
+                v.push(i(
+                    g::PIN,
+                    &name,
+                    Act::Set(std::rc::Rc::new(move |cfg| {
+                        let count = cfg.floating.islands.iter().filter(|(i, d)| d.enabled && **i != Island::Pill).count();
+                        let module = cfg.floating.islands.entry(id).or_default();
+                        module.enabled = true;
+                        module.position.get_or_insert_with(|| smooth_core::config::FloatingPosition {
+                            monitor: key.clone(),
+                            x: if id == Island::Pill { 32768 } else { 0 },
+                            y: if id == Island::Pill { 0 } else { (count as u16) * 5500 },
+                        });
+                    })),
+                ));
+            }
+            if matches!(m, Menu::MusicCard | Menu::Module(Island::Pill)) && st.cfg.home.media {
+                let (glyph, text) = if st.cfg.home.floating_music { (g::UNPIN, "Return music") } else { (g::PIN, "Float music") };
+                v.push(i(glyph, label(text), Act::Set(std::rc::Rc::new(|c| c.home.floating_music ^= true))));
+            }
+            if *m != Menu::MusicCard {
+                v.push(None);
+                v.extend(items(st, ctx, &Menu::Bar));
+            }
+            v
+        }
+        Menu::Floating(target) => {
+            use super::music_text::label;
+            let target = *target;
+            let o = target.map_or(st.cfg.floating.music, |id| st.cfg.floating.islands.get(&id).map(|d| d.options).unwrap_or_default());
+            let toggle = |on, name, edit: fn(&mut smooth_core::config::FloatingOptions)| {
+                i(if on { g::CHECK } else { NONE }, label(name), Act::Set(std::rc::Rc::new(move |cfg| edit(cfg.floating.options(target)))))
+            };
+            let mut v = vec![
+                i(g::RIGHT, &format!("{}   {}%", label("Idle opacity"), o.idle_opacity), Act::Open(What::Menu(Menu::Opacity(target)))),
+                toggle(o.locked, if target.is_none() { "Lock position and size" } else { "Lock position" }, |o| o.locked ^= true),
+                toggle(o.click_through, "Click through", |o| o.click_through ^= true),
+                says(NOTE, label("Hold Ctrl to interact").into()),
+                toggle(o.auto_hide, "Auto-hide at an edge", |o| o.auto_hide ^= true),
+            ];
+            if target.is_none() && !o.locked {
+                v.push(None);
+                v.push(i(g::RIGHT, &format!("{}   {}%", label("Player size"), st.cfg.home.music_scale), Act::Open(What::Menu(Menu::PlayerSize))));
+                if st.displays.len() > 1 {
+                    v.push(i(g::RIGHT, label("Player screen"), Act::Open(What::Menu(Menu::PlayerScreen))));
+                }
+            }
+            if target == Some(smooth_core::config::Island::Pill) && st.cfg.home.media {
+                v.push(None);
+                v.extend(items(st, ctx, &Menu::MusicCard));
+            }
+            v.push(None);
+            v.push(i(
+                g::UNPIN,
+                label(if target.is_none() { "Return music" } else { "Return to Dock" }),
+                Act::Set(std::rc::Rc::new(move |cfg| {
+                    if let Some(id) = target {
+                        cfg.floating.islands.entry(id).or_default().enabled = false;
+                    } else {
+                        cfg.home.floating_music = false;
+                    }
+                })),
+            ));
+            v
+        }
+        Menu::Opacity(target) => {
+            let target = *target;
+            let current = target.and_then(|i| st.cfg.floating.islands.get(&i).map(|d| d.options)).unwrap_or(st.cfg.floating.music);
+            let mut v = vec![says(QUESTION, super::music_text::label("Idle opacity").into()), says(NOTE, super::music_text::label("Full opacity on hover").into()), None];
+            v.extend(
+                [40, 60, 80, 100]
+                    .map(|p| i(if p == current.idle_opacity { g::CHECK } else { NONE }, &format!("{p}%"), Act::Set(std::rc::Rc::new(move |cfg| cfg.floating.options(target).idle_opacity = p)))),
+            );
+            v
+        }
+        Menu::PlayerSize => {
+            [80, 100, 125, 150].map(|p| i(if p == st.cfg.home.music_scale { g::CHECK } else { NONE }, &format!("{p}%"), Act::Set(std::rc::Rc::new(move |cfg| cfg.home.music_scale = p)))).into()
+        }
+        Menu::PlayerScreen => st
+            .displays
+            .iter()
+            .map(|d| {
+                let key = d.key.clone();
+                i(
+                    if d.monitor == ctx.monitor { g::CHECK } else { NONE },
+                    &d.name,
+                    Act::Set(std::rc::Rc::new(move |cfg| {
+                        let (x, y) = cfg.home.music_position.as_ref().map_or((u16::MAX, 0), |p| (p.x, p.y));
+                        cfg.home.music_position = Some(smooth_core::config::FloatingPosition { monitor: key.clone(), x, y });
+                    })),
+                )
+            })
+            .collect(),
         Menu::Bar => {
             let mut v = vec![];
             if st.update.newer().is_some() {

@@ -63,6 +63,12 @@ pub enum What {
     Welcome(u8),
 }
 
+impl What {
+    pub fn floating_menu(&self) -> bool {
+        matches!(self, Self::Menu(Menu::Floating(_) | Menu::Opacity(_) | Menu::PlayerSize | Menu::PlayerScreen))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quick {
     Main,
@@ -76,6 +82,12 @@ pub enum Quick {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
+    Module(Island),
+    Floating(Option<Island>),
+    Opacity(Option<Island>),
+    PlayerSize,
+    PlayerScreen,
+    MusicCard,
     App(String),
     /// An app with an icon for each window, and this one.
     One(String, isize),
@@ -740,11 +752,16 @@ pub struct State {
     pub light: Option<(f32, Instant)>,
     pub hint: Option<Hint>,
     pub keys: Option<Keys>,
+    /// The detached player has its own controls and never changes the pill's width.
+    pub floating_keys: bool,
+    pub detached: BTreeMap<Island, crate::floating::Placed>,
+    pub suppress_pill_alert: bool,
+    pub music_widget: crate::floating::Widget,
     /// How bright the panel is in percent, if Windows tells.
     pub bright: Option<u8>,
     pub tray: Vec<os::tray::Icon>,
     pub tray_drag: Option<TrayDrag>,
-    pub tray_alerts: HashMap<String, Instant>,
+    pub tray_alerts: HashMap<os::tray::IconId, Instant>,
     pub tray_dim: bool,
 
     pub weather: Option<Weather>,
@@ -955,6 +972,10 @@ impl State {
             light: None,
             hint: None,
             keys: None,
+            floating_keys: false,
+            detached: Default::default(),
+            suppress_pill_alert: false,
+            music_widget: Default::default(),
             bright: None,
             tray: vec![],
             tray_drag: None,
@@ -1267,7 +1288,7 @@ impl State {
     /// The islands of a screen, from left to right.
     pub fn islands_on(&self, monitor: isize) -> impl Iterator<Item = Island> + '_ {
         let key = self.key(monitor);
-        self.cfg.bar.islands().filter(move |i| self.cfg.bar.is_on(*i, key))
+        self.cfg.bar.islands().filter(move |i| !self.cfg.floating.detached(*i) && self.cfg.bar.is_on(*i, key))
     }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
@@ -1363,10 +1384,16 @@ impl State {
     }
     /// Is this a screen that tells about what is new?
     pub fn tells(&self, monitor: isize) -> bool {
+        if self.cfg.floating.detached(Island::Pill) {
+            return !self.suppress_pill_alert && self.detached.get(&Island::Pill).is_none_or(|d| d.monitor == monitor);
+        }
         self.told_on.is_none_or(|m| m == monitor)
     }
     /// The corner of that screen that has a card for the newest notification now.
     pub fn card(&self, monitor: isize) -> Option<Corner> {
+        if self.cfg.floating.detached(Island::Pill) {
+            return None;
+        }
         let there = self.tells(monitor) && self.toast.as_ref().is_some_and(|t| t.until > Instant::now());
         Some(self.cfg.alerts.card).filter(|c| there && *c != Corner::Off)
     }
@@ -1388,7 +1415,7 @@ impl State {
     /// What it shows when that moment is over.
     pub fn pill_below(&self, monitor: isize) -> Pill {
         let now = Instant::now();
-        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && self.cfg.alerts.card == Corner::Off);
+        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && (self.cfg.alerts.card == Corner::Off || self.cfg.floating.detached(Island::Pill)));
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if shot.is_some() && shot > toast {
             // Of these two whichever came last.

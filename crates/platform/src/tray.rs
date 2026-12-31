@@ -34,7 +34,15 @@ pub struct Icon {
     version: u32,
 }
 
+/// A live icon, as distinct from a pin shared by several running instances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IconId(isize, u32, u128);
+
 impl Icon {
+    pub fn identity(&self) -> IconId {
+        IconId(self.hwnd, self.uid, self.guid)
+    }
+
     pub fn available(&self) -> bool {
         !self.hidden && !self.of_windows() && self.image.is_some()
     }
@@ -171,6 +179,18 @@ impl Located {
         Self { hwnd: i.hwnd, uid: i.uid, guid: i.guid, place }
     }
 }
+// Only listen for popups of the messenger whose icon is under the pointer.
+static CHAT_OWNER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) fn watched_owner(h: HWND) -> bool {
+    let pid = CHAT_OWNER.load(Relaxed);
+    pid != 0 && crate::wins::pid(h) == pid
+}
+
+static CHAT_POPUP: AtomicIsize = AtomicIsize::new(0);
+pub(crate) fn watched_popup(window: isize) -> bool {
+    CHAT_POPUP.load(Relaxed) == window
+}
+
 /// The one under the pointer, and the one clicked last: its menu stays after the pointer has gone.
 static HOVERED: Mutex<Option<Located>> = Mutex::new(None);
 static CLICKED: Mutex<Option<Located>> = Mutex::new(None);
@@ -927,6 +947,9 @@ pub struct Hover {
     place: RECT,
     pid: u32,
     preview: Option<isize>,
+    observed: Option<ChatPreview>,
+    // There can be a small gap between a tray cell and its popup.
+    departed: Option<(Icon, std::time::Instant)>,
     /// With the place of the pointer, and whether it has rested there.
     over: Option<(Icon, (i32, i32), bool)>,
 }
@@ -942,7 +965,11 @@ impl Hover {
             if !reachable(i) {
                 return;
             }
+            self.forget_preview();
             self.pid = owner_pid(i);
+            if i.exe.as_deref().is_some_and(messenger) {
+                CHAT_OWNER.store(self.pid, Relaxed);
+            }
             self.over = Some((i.clone(), (i32::MIN, 0), false));
         }
         self.place = place;
@@ -964,12 +991,22 @@ impl Hover {
         }
     }
     pub fn end(&mut self) {
-        let entering = self.entering_preview();
+        if self.over.is_none() {
+            return;
+        }
+        CHAT_OWNER.store(0, Relaxed);
+        if let Some(p) = self.chat_preview(0) {
+            self.remember(p);
+        }
+        let entering = self.observed.as_ref().is_some_and(|p| p.contains(crate::util::cursor()) && p.visible()) || self.entering_preview();
         let Some((i, (x, y), rested)) = self.over.take() else { return };
         self.preview = None;
         *HOVERED.lock().unwrap() = None;
         if entering || owner_pid(&i) != self.pid {
             return;
+        }
+        if i.exe.as_deref().is_some_and(messenger) {
+            self.departed = Some((i.clone(), std::time::Instant::now()));
         }
         tell(&i, WM_MOUSELEAVE, x, y);
         if rested && i.version >= 4 {
@@ -1023,14 +1060,14 @@ impl Hover {
 
     /// Check only on tooltip delivery. A nearby popup from the same program
     /// should not be obscured by our label. Never inspect its text or controls.
-    pub fn popup_visible(&self) -> bool {
+    pub fn popup_visible(&mut self) -> bool {
         if self.over.is_none() {
             return false;
         }
         struct Query {
             pid: u32,
             place: RECT,
-            found: bool,
+            found: isize,
         }
         unsafe extern "system" fn check(h: HWND, data: LPARAM) -> BOOL {
             unsafe {
@@ -1040,23 +1077,137 @@ impl Hover {
                 }
                 let style = GetWindowLongW(h, GWL_STYLE) as u32;
                 let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-                if style & WS_POPUP.0 == 0 && ex & WS_EX_TOOLWINDOW.0 == 0 {
+                if !preview_style(style, ex) {
                     return true.into();
                 }
                 let mut r = RECT::default();
                 if GetWindowRect(h, &mut r).is_ok() && nearby(q.place, r) {
-                    q.found = true;
+                    q.found = id(h);
                     return false.into();
                 }
                 true.into()
             }
         }
-        let mut query = Query { pid: self.pid, place: self.place, found: false };
+        let mut query = Query { pid: self.pid, place: self.place, found: 0 };
         unsafe {
             let _ = EnumWindows(Some(check), LPARAM(&mut query as *mut _ as isize));
         }
-        query.found
+        if query.found != 0 {
+            self.preview_shown(query.found);
+        }
+        query.found != 0
     }
+}
+
+/// QQ's Electron preview is a layered topmost window without WS_POPUP.
+fn preview_style(style: u32, ex: u32) -> bool {
+    style & WS_POPUP.0 != 0 || ex & WS_EX_TOOLWINDOW.0 != 0 || ex & (WS_EX_LAYERED.0 | WS_EX_TOPMOST.0) == WS_EX_LAYERED.0 | WS_EX_TOPMOST.0
+}
+
+pub fn messenger(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    ["WXWork.exe", "QQ.exe", "TIM.exe", "Weixin.exe", "WeChat.exe"].iter().any(|s| name.eq_ignore_ascii_case(s))
+}
+
+/// Remember the popup the pointer crossed into. Its owner may hide it
+/// before the shell drains WM_ACTIVATE. Never look at chat text or controls.
+#[derive(Clone)]
+pub struct ChatPreview {
+    pub window: isize,
+    pub pid: u32,
+    pub icon: Icon,
+    area: RECT,
+}
+impl ChatPreview {
+    pub fn visible(&self) -> bool {
+        window_pid(self.window) == self.pid && unsafe { IsWindowVisible(hwnd(self.window)).as_bool() }
+    }
+    pub fn contains(&self, (x, y): (i32, i32)) -> bool {
+        (self.area.left..self.area.right).contains(&x) && (self.area.top..self.area.bottom).contains(&y)
+    }
+}
+impl Hover {
+    fn chat_preview(&self, window: isize) -> Option<ChatPreview> {
+        let icon = self.over.as_ref().map(|o| &o.0).or_else(|| self.departed.as_ref().filter(|(_, t)| window != 0 && t.elapsed().as_secs() < 3).map(|(i, _)| i))?;
+        if self.pid == 0 || !icon.exe.as_deref().is_some_and(messenger) {
+            return None;
+        }
+        let (x, y) = crate::util::cursor();
+        unsafe {
+            let h = if window == 0 { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) } else { hwnd(window) };
+            if h.is_invalid() || crate::wins::pid(h) != self.pid || owner_pid(icon) != self.pid {
+                return None;
+            }
+            let style = GetWindowLongW(h, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r).ok()?;
+            if !is_preview(self.place, r, style, ex, self.preview == Some(id(h))) {
+                return None;
+            }
+            let p = ChatPreview { window: id(h), pid: self.pid, icon: icon.clone(), area: r };
+            (window != 0 || p.contains((x, y))).then_some(p)
+        }
+    }
+
+    fn remember(&mut self, p: ChatPreview) {
+        CHAT_POPUP.store(p.window, Relaxed);
+        self.observed = Some(p);
+    }
+
+    // The popup can be destroyed by the time WM_ACTIVATE is processed.
+    // Snapshot its bounds on SHOW, while the user is still over the icon.
+    pub fn preview_shown(&mut self, window: isize) {
+        if let Some(p) = self.chat_preview(window).filter(|p| p.visible()) {
+            self.remember(p);
+        }
+    }
+
+    pub fn take_chat_preview(&mut self, next: isize, at: (i32, i32)) -> Option<ChatPreview> {
+        let next = if next == 0 { crate::wins::foreground() } else { next };
+        let popup =
+            self.chat_preview(next).filter(|p| p.contains(at)).or_else(|| self.observed.take().filter(|p| p.contains(at) && (p.window == next || !p.visible() || !crate::wins::stays(next))))?;
+        if owner_pid(&popup.icon) != popup.pid || ![0, popup.pid].contains(&window_pid(popup.window)) {
+            return None;
+        }
+        CHAT_POPUP.store(popup.window, Relaxed);
+        Some(popup)
+    }
+
+    pub fn take_hidden_preview(&mut self, window: isize) -> Option<ChatPreview> {
+        self.observed.take_if(|p| p.window == window && !p.visible())
+    }
+
+    pub fn forget_preview(&mut self) {
+        CHAT_OWNER.store(0, Relaxed);
+        CHAT_POPUP.store(0, Relaxed);
+        self.observed = None;
+        self.departed = None;
+    }
+}
+
+fn is_preview(icon: RECT, r: RECT, style: u32, ex: u32, known: bool) -> bool {
+    let unit = (icon.bottom - icon.top).max(24);
+    nearby(icon, r) && (known || (preview_style(style, ex) && ex & WS_EX_APPWINDOW.0 == 0 && style & WS_THICKFRAME.0 == 0 && r.right - r.left <= unit * 20 && r.bottom - r.top <= unit * 28))
+}
+
+#[test]
+fn tray_previews_are_not_main_windows() {
+    let icon = RECT { left: 2287, top: 1202, right: 2325, bottom: 1240 };
+    let popup = RECT { left: 2183, top: 1058, right: 2463, bottom: 1202 };
+    assert!(is_preview(icon, popup, 0x14c20000, 0x280108, false));
+    assert!(is_preview(icon, popup, 0x06000000, 0x800a8, false));
+    assert!(is_preview(icon, popup, 0, 0, true));
+    assert!(!is_preview(icon, popup, 0x14c70000, 0x200100, false));
+    assert!(!is_preview(icon, popup, 0x96c70000, 0x100, false));
+    assert!(!is_preview(icon, RECT { left: -900, right: -600, ..popup }, 0x14c20000, 0x280108, false));
+    for name in ["qq.exe", "TIM.exe", "Weixin.exe", "WeChat.exe", "WXWork.exe"] {
+        assert!(messenger(name));
+    }
+    assert!(!messenger("NotQQ.exe"));
+    let a = Icon { hwnd: 1, uid: 3, pin_key: "app:qq:3".into(), ..Default::default() };
+    assert_ne!(a.identity(), Icon { hwnd: 2, ..a.clone() }.identity());
+    assert_ne!(a.identity(), Icon { guid: 5, ..a.clone() }.identity());
 }
 
 fn preview_position(icon: RECT, popup: RECT, work: RECT) -> Option<(i32, i32)> {
@@ -1330,6 +1481,29 @@ mod tests {
         assert!(nearby(place, RECT { left: -300, top: -200, right: -50, bottom: 60 }));
         assert!(!nearby(place, RECT { left: 100, top: 70, right: 200, bottom: 210 }));
         assert!(!nearby(place, RECT::default()));
+    }
+
+    #[test]
+    fn hidden_or_destroyed_preview_can_transfer_focus_after_the_icon_lost_hover() {
+        // No visible UI or pointer injection. Model the callback and popup with
+        // separate windows and replay WM_ACTIVATE using its original position.
+        unsafe {
+            let owner = CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
+            let icon = Icon { hwnd: id(owner), exe: Some("QQ.exe".into()), ..Default::default() };
+            let popup = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, 100, 100, 280, 144, None, None, None, None).unwrap();
+            let mut hover = Hover { pid: owner_pid(&icon), place: RECT { left: 220, top: 244, right: 258, bottom: 282 }, over: Some((icon.clone(), (225, 250), true)), ..Default::default() };
+            let snapshot = hover.chat_preview(id(popup)).unwrap();
+            hover.over = None;
+            let _ = DestroyWindow(popup);
+            hover.observed = Some(snapshot.clone());
+            assert!(hover.take_chat_preview(id(popup), (20, 10)).is_none());
+            hover.observed = Some(snapshot);
+            let caught = hover.take_chat_preview(id(popup), (135, 220)).unwrap();
+            assert!(!caught.visible());
+            assert_eq!(caught.icon.identity(), icon.identity());
+            hover.forget_preview();
+            let _ = DestroyWindow(owner);
+        }
     }
 
     #[test]

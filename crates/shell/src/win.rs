@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::RemoteDesktop::*;
-use windows::Win32::System::SystemServices::{GUID_ACTIVE_POWERSCHEME, GUID_CONSOLE_DISPLAY_STATE, GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS, GUID_POWER_SAVING_STATUS};
+use windows::Win32::System::SystemServices::{GUID_ACTIVE_POWERSCHEME, GUID_CONSOLE_DISPLAY_STATE, GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS, GUID_POWER_SAVING_STATUS, MK_LBUTTON};
 use windows::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -49,7 +49,8 @@ pub enum Ime {
 /// What happened, in the order it happened. The first number is the window, points are desktop pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
-    Move(isize, i32, i32),
+    /// Desktop coordinates and the logical left-button state at message time.
+    Move(isize, i32, i32, bool),
     Leave(isize),
     Press(isize, Button, i32, i32),
     Release(isize, Button, i32, i32),
@@ -63,7 +64,7 @@ pub enum Ev {
     Key(u16),
     Char(char),
     Ime(Ime),
-    Active(isize, bool),
+    Active(isize, bool, isize, (i32, i32)),
     /// The shell hook: code and window.
     Shell(u32, isize),
     Clipboard,
@@ -156,7 +157,10 @@ pub const STRIP: u32 = WM_APP + 2;
 
 fn queue(q: &mut VecDeque<Ev>, e: Ev) {
     match (&e, q.back_mut()) {
-        (Ev::Move(a, ..), Some(Ev::Move(b, ..))) | (Ev::Touch(a, Touch::Move, ..), Some(Ev::Touch(b, Touch::Move, ..))) if a == b => {
+        (Ev::Move(a, _, _, down), Some(Ev::Move(b, _, _, was))) if a == b && down == was => {
+            q.pop_back();
+        }
+        (Ev::Touch(a, Touch::Move, ..), Some(Ev::Touch(b, Touch::Move, ..))) if a == b => {
             q.pop_back();
         }
         // Painted once for all the small steps that have come together, but turning back is a step of its own.
@@ -242,7 +246,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let _ = TrackMouseEvent(&mut t);
                 }
                 let (sx, sy) = screen(x, y);
-                push(Ev::Move(me, sx, sy));
+                push(Ev::Move(me, sx, sy, w.0 & MK_LBUTTON.0 as usize != 0));
             }
             // WM_MOUSELEAVE
             0x02A3 => {
@@ -352,7 +356,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
             }
             WM_ACTIVATE => {
-                push(Ev::Active(me, w.0 & 0xffff != WA_INACTIVE as usize));
+                push(Ev::Active(me, w.0 & 0xffff != WA_INACTIVE as usize, l.0, smooth_platform::util::cursor()));
                 // This is what gives the window the keyboard.
                 return DefWindowProcW(h, m, w, l);
             }

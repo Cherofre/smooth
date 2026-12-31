@@ -885,6 +885,8 @@ pub enum Change {
     /// A window like the one Windows shows the volume in; which one.
     Bubble(isize),
     WeComPreview(isize),
+    TrayPreviewShown(isize),
+    TrayPreviewHidden(isize, (i32, i32)),
 }
 
 /// Keep the banners of Windows off the screen, because we show what they say.
@@ -970,11 +972,18 @@ pub fn watch(post: Post<Change>) {
                 MOVED.set(Some(now));
                 Change::Moved
             }
+            EVENT_OBJECT_HIDE => {
+                if !crate::tray::watched_popup(id(h)) {
+                    return;
+                }
+                Change::TrayPreviewHidden(id(h), crate::util::cursor())
+            }
             EVENT_OBJECT_SHOW => {
                 match class(h).as_str() {
                     "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => {}
                     ISLAND if is_bubble(h) => return tell(Change::Bubble(id(h))),
                     "WeWorkNewTipsWindow" => return tell(Change::WeComPreview(id(h))),
+                    _ if crate::tray::watched_owner(h) => return tell(Change::TrayPreviewShown(id(h))),
                     _ => return,
                 }
                 // Explorer may show it as often as we hide it. Whoever hears of it looks again a little later.
@@ -1040,7 +1049,7 @@ pub fn watch(post: Post<Change>) {
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
+            (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
         ] {
             SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }

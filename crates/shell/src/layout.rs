@@ -32,12 +32,22 @@ pub fn mirrored(st: &State) -> bool {
     st.rtl && !st.cfg.bar.edge.upright()
 }
 
-/// Keep the player clear of the bar on all four edges, including when hidden.
+/// Dock buttons are centered in the taller pill row. Detached widgets align
+/// their outside edges with that visible button frame, including on other screens.
+pub const fn button_inset(distance: f32) -> f32 {
+    distance + (bar::PILL_H - bar::H) / 2.
+}
+
+/// Use the same travel for a drag and its inverse, including on fractional-DPI screens.
 fn travel(ctx: Ctx, st: &State, (w, h): (f32, f32)) -> Rect {
-    let pad = |e: Edge| 16.0 + if st.cfg.bar.edge == e { strip(st) } else { 0.0 };
-    let x = (ctx.w - w).clamp(0.0, pad(Edge::Left));
-    let y = (ctx.h - h).clamp(0.0, pad(Edge::Top));
-    rect(x, y, (ctx.w - w - x - pad(Edge::Right)).max(0.0), (ctx.h - h - y - pad(Edge::Bottom)).max(0.0))
+    let axis = |span: f32| {
+        let room = span.max(0.);
+        let pad = button_inset(st.cfg.bar.distance).min(room / 2.);
+        (pad, room - 2. * pad)
+    };
+    let (x, dx) = axis(ctx.w - w);
+    let (y, dy) = axis(ctx.h - h);
+    rect(x, y, dx, dy)
 }
 
 /// The saved scale is independent of monitor DPI. A narrow display may
@@ -51,14 +61,21 @@ pub fn player_size(ctx: Ctx, st: &State, percent: u16) -> (f32, f32) {
 
 pub fn floating(ctx: Ctx, st: &State, size: (f32, f32), pos: Option<&FloatingPosition>) -> Rect {
     let r = travel(ctx, st, size);
-    let (x, y) = pos.map_or((u16::MAX, 0), |p| (p.x, p.y));
-    let offset = |n: u16, span: f32| (n as f32 / u16::MAX as f32 * span).round();
-    rect(r.x + offset(x, r.w), r.y + offset(y, r.h), size.0, size.1)
+    let Some(p) = pos else {
+        // Keep a new player clear of the Dock. Explicitly placed widgets can
+        // use empty space on either side of it.
+        let edge = (st.bars.is_empty() || st.bars.contains(&ctx.monitor)).then_some(st.cfg.bar.edge);
+        let x = r.right() - if edge == Some(Edge::Right) { strip(st).min(r.w) } else { 0. };
+        let y = r.y + if edge == Some(Edge::Top) { strip(st).min(r.h) } else { 0. };
+        return rect(x, y, size.0, size.1);
+    };
+    let offset = |n: u16, span: f32| if n == u16::MAX { span } else { (n as f32 / u16::MAX as f32 * span).round().min(span) };
+    rect(r.x + offset(p.x, r.w), r.y + offset(p.y, r.h), size.0, size.1)
 }
 
 pub fn dragged(ctx: Ctx, st: &State, size: (f32, f32), monitor: &str, x: f32, y: f32) -> FloatingPosition {
     let r = travel(ctx, st, size);
-    let fraction = |n: f32, span: f32| ((n / span.max(1.0)).clamp(0.0, 1.0) * u16::MAX as f32).round() as u16;
+    let fraction = |n: f32, span: f32| if span > 0. { ((n / span).clamp(0.0, 1.0) * u16::MAX as f32).round() as u16 } else { 0 };
     FloatingPosition { monitor: monitor.into(), x: fraction(x - r.x, r.w), y: fraction(y - r.y, r.h) }
 }
 
@@ -127,7 +144,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             _ => rest,
         };
         // Panels grow away from the edge.
-        (p.kind, edge.place((ctx.w, ctx.h), Seat { at: p.x, len: p.w, off: margin + (bar::PILL_H - rest) / 2.0, deep }))
+        (p.kind, edge.place((ctx.w, ctx.h), Seat { at: p.x, len: p.w, off: if p.kind == Island::Pill { margin } else { button_inset(margin) }, deep }))
     };
     let mut out: Vec<_> = placed.into_iter().map(place).collect();
     if edge.upright() && !st.pill_away(ctx.monitor) {
@@ -230,6 +247,13 @@ fn within(ctx: Ctx, r: Rect) -> Rect {
     let near = |at: f32, room: f32| at.clamp(MARGIN, (room - MARGIN).max(MARGIN));
     rect(near(r.x, ctx.w - r.w), near(r.y, ctx.h - r.h), r.w, r.h)
 }
+/// Follow the detached island, flipping above it near the bottom of a display.
+pub fn beside_widget(ctx: Ctx, from: Rect, (w, h): (f32, f32)) -> Rect {
+    let below = from.bottom() + 9.;
+    let y = if below + h + MARGIN <= ctx.h || from.y < ctx.h - from.bottom() { below } else { from.y - h - 9. };
+    within(ctx, rect(from.cx() - w / 2., y, w, h))
+}
+
 pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     let (edge, inset) = (st.cfg.bar.edge, inset(st, ctx.monitor));
     let ((width, height), (len, deep)) = (edge.turn((ctx.w, ctx.h)), edge.turn(size));
@@ -382,7 +406,8 @@ mod tests {
         let (ctx, mut st) = screen(1920.0, 1080.0);
         let size = crate::views::home::PLAYER_SIZE;
         let first = floating(ctx, &st, size, None);
-        assert_eq!((first.right(), first.y), (1904.0, 16.0));
+        let inset = button_inset(st.cfg.bar.distance);
+        assert_eq!((first.right(), first.y), (ctx.w - inset, inset));
         for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
             st.cfg.bar.edge = edge;
             let pos = dragged(ctx, &st, size, "second", 510.0, 414.0);
@@ -391,9 +416,55 @@ mod tests {
             let pos = dragged(ctx, &st, size, "second", -70.0, 2000.0);
             let (small, _) = screen(800.0, 480.0);
             let r = floating(small, &st, size, Some(&pos));
-            assert_eq!(r.x, 16.0 + if edge == Edge::Left { strip(&st) } else { 0.0 });
-            assert!(r.bottom() <= small.h - if edge == Edge::Bottom { strip(&st) } else { 0.0 });
+            assert_eq!((r.x, r.bottom()), (inset, small.h - inset));
             assert!(floating(small, &st, size, None).y >= if edge == Edge::Top { strip(&st) } else { 0.0 });
+        }
+    }
+    #[test]
+    fn detached_widgets_match_actual_dock_buttons_on_each_edge() {
+        let sh = shared();
+        for k in [1.0f32, 1.25, 1.5, 1.75] {
+            let (mut ctx, mut st) = screen(2560. / k, 1440. / k);
+            st.bars = vec![ctx.monitor];
+            for i in [Island::Pill, Island::Status] {
+                st.cfg.floating.islands.entry(i).or_default().enabled = true;
+            }
+            let size = (175., bar::H);
+            let p = dragged(ctx, &st, size, "main", ctx.w, ctx.h);
+            let top = dragged(ctx, &st, size, "main", ctx.w / 2. - size.0 / 2., -50.);
+            for edge in Edge::ALL.iter().copied() {
+                st.cfg.bar.edge = edge;
+                for distance in [0., 2., 8., Bar::DISTANCE_MAX] {
+                    st.cfg.bar.distance = distance;
+                    let row = islands(&st, &sh, &mut ctx, None);
+                    let apps = row.iter().find(|(i, _)| *i == Island::Apps).unwrap().1;
+                    let inset = edge.seat((ctx.w, ctx.h), apps).off;
+                    assert!((inset - (distance + 3.)).abs() < 0.001);
+                    let placed = floating(ctx, &st, size, Some(&p));
+                    let pixels = crate::surface::px(placed, k);
+                    assert_eq!((pixels.right(), pixels.bottom()), ((2560. - inset * k).round(), (1440. - inset * k).round()));
+                    assert_eq!(dragged(ctx, &st, size, "main", placed.x, placed.y), p);
+                    for size in [(142., bar::PILL_H), (320., 62.), crate::views::home::PLAYER_SIZE] {
+                        let widget = floating(ctx, &st, size, Some(&top));
+                        assert!((widget.y - inset).abs() < 0.001);
+                        assert!((widget.cx() - ctx.w / 2.).abs() <= 1.);
+                        assert!(crate::floating::Docked::at(widget, ctx.w, ctx.h, None).is_some());
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn widget_only_monitor_can_reach_each_edge() {
+        let (ctx, mut st) = screen(1920.0, 1080.0);
+        st.bars = vec![ctx.monitor + 1];
+        let size = crate::views::home::PLAYER_SIZE;
+        for (edge, x, y) in [(Edge::Top, 500., -1.), (Edge::Bottom, 500., 2000.), (Edge::Left, -1., 450.), (Edge::Right, 2200., 450.)] {
+            st.cfg.bar.edge = edge;
+            let pos = dragged(ctx, &st, size, "other", x, y);
+            let rect = floating(ctx, &st, size, Some(&pos));
+            assert!(crate::floating::Docked::at(rect, ctx.w, ctx.h, None).is_some());
+            assert!(crate::floating::Docked::at(rect, ctx.w, ctx.h, Some(edge)).is_none());
         }
     }
     #[test]

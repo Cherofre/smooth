@@ -65,7 +65,7 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 }
 /// Whether a panel that could grow out of an island opens beside the bar instead. Start can do so on its own.
 pub fn floats(st: &State, w: &What) -> bool {
-    panel_owner(w).is_some() && (st.cfg.bar.floats() || *w == What::Start && st.cfg.search.start_at != StartAt::Pill)
+    panel_owner(w).is_some_and(|i| st.cfg.floating.detached(i)) || panel_owner(w).is_some() && (st.cfg.bar.floats() || *w == What::Start && st.cfg.search.start_at != StartAt::Pill)
 }
 
 /// The island that normally expands, even when the panel is set to float.
@@ -109,6 +109,10 @@ pub fn place_of(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect>
         What::Menu(_) => layout::at(st, ctx, p.from.x, p.from.y, s),
         // Magnified apps reach above the bar.
         What::Tip(_) | What::WheelVolume => layout::above(st, ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
+        w if *w != What::Start && panel_owner(w).is_some_and(|i| st.detached.get(&i).is_some_and(|d| d.monitor == ctx.monitor)) => {
+            let owner = panel_owner(w).unwrap();
+            layout::beside_widget(ctx, st.detached[&owner].rest, s)
+        }
         w if floats(st, w) => layout::popover(st, ctx, p.from, s),
         _ => layout::above(st, ctx, p.from, s, 10.0),
     }
@@ -237,6 +241,7 @@ pub struct Overlay {
     line: Option<(Frame, Color)>,
     /// The islands, and what opens above them.
     bars: ContainerVisual,
+    widgets: ContainerVisual,
     panels: ContainerVisual,
     touch: Touch,
     style: GlassStyle,
@@ -250,6 +255,7 @@ pub struct Overlay {
     pub bar: Vec<(Island, Surface)>,
     /// What takes each of them over the edge and back.
     carriers: Vec<(Island, Carrier)>,
+    detached: Vec<(Island, Surface, crate::floating::Presentation)>,
     music: Option<Surface>,
     pop: Option<Surface>,
     sheet: Option<Surface>,
@@ -269,12 +275,15 @@ pub struct Overlay {
     region: Vec<(i32, i32, i32, i32, i32)>,
     pub side: Side,
     pub music_only: bool,
+    music_visual: crate::floating::Presentation,
     /// The pill is out without the others, so it takes the middle of the screen.
     alone: bool,
     /// What was out of sight goes to its new place unseen.
     unseen: bool,
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
+    /// Only explicitly pinned widgets accept clicks while the Dock steps aside for a game.
+    game_passthrough: bool,
     /// Every click on this screen ends up with us.
     covers: bool,
     /// Pixels at the end of that edge which are left to the buttons of a window.
@@ -288,7 +297,7 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// `covered`: something is full screen there, so it starts out of sight. `game`: as after `vanish`.
+    /// `covered`: something is full screen there, so it starts out of sight. `game`: as after `pass_to_game`.
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor, covered: bool, game: bool) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
         Self::inside(gfx, st, m, show, input, covered, game).inspect_err(|_| {
@@ -308,6 +317,7 @@ impl Overlay {
         let desk = c.CreateContainerVisual()?;
         root.Children()?.InsertAtTop(&desk)?;
         pin(&desk, edge, m)?;
+        let widgets = c.CreateContainerVisual()?;
         let (bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
         let touch = Touch::new(gfx, edge.turn((620.0 * scale, 150.0 * scale)), Self::glow(st))?;
         let feeler = c.CreateSpriteVisual()?;
@@ -315,6 +325,7 @@ impl Overlay {
         desk.Children()?.InsertAtTop(&feeler)?;
         desk.Children()?.InsertAtTop(&touch.visual)?;
         desk.Children()?.InsertAtTop(&bars)?;
+        desk.Children()?.InsertAtTop(&widgets)?;
         desk.Children()?.InsertAtTop(&panels)?;
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
@@ -333,6 +344,7 @@ impl Overlay {
             line: None,
             filled: false,
             bars,
+            widgets,
             panels,
             touch,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), edge.inward(-1.0))?,
@@ -345,6 +357,7 @@ impl Overlay {
             strip_tries: 0,
             bar: vec![],
             carriers: vec![],
+            detached: Vec::new(),
             music: None,
             pop: None,
             sheet: None,
@@ -359,10 +372,12 @@ impl Overlay {
             held: None,
             region: vec![],
             music_only: false,
+            music_visual: Default::default(),
             side: if covered { Side::Gone } else { Side::Here },
             alone: false,
             unseen: false,
             kept_off: covered,
+            game_passthrough: game,
             covers: false,
             spared: 0,
             guest: 0,
@@ -445,7 +460,13 @@ impl Overlay {
         self.feel(st)?;
         let mut done = Ok(());
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.music, &mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self
+            .bar
+            .iter_mut()
+            .map(|b| &mut b.1)
+            .chain(self.detached.iter_mut().map(|b| &mut b.1))
+            .chain([&mut self.music, &mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten())
+        {
             // As in `refresh`, one that fails does not keep the others from it.
             done = done.and(s.redo(&cx, &self.style));
         }
@@ -590,38 +611,86 @@ impl Overlay {
     fn update_music(&mut self, st: &State, motion: Motion, music: Option<(isize, Rect)>, dirty: u32) -> Result<()> {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let size = self.whole_screen();
-        // Below every panel, including a Home panel that grows out of the bar.
+        // User-positioned widgets sit above Dock buttons and below popovers.
         // The input region and the visual must follow the pointer without a spring.
         match (self.music.as_mut(), music) {
-            (Some(s), Some((_, r))) => s.update(&cx, &What::FloatingMusic, r, dirty, None)?,
+            (Some(s), Some((_, r))) => {
+                let spring = self.music_visual.slide(&st.music_widget, s.rect == r, motion);
+                s.update(&cx, &What::FloatingMusic, r, dirty, spring)?;
+            }
             (None, Some((_, r))) => {
                 let s = Surface::new(&cx, &self.style, size, &What::FloatingMusic, r, (0.5, 0.5))?;
-                self.bars.Children()?.InsertAtBottom(&s.glass.root)?;
+                self.widgets.Children()?.InsertAtBottom(&s.glass.root)?;
                 s.glass.show()?;
+                self.music_visual = Default::default();
                 self.music = Some(s);
                 self.raise();
             }
             (Some(s), None) => {
-                self.bars.Children()?.Remove(&s.glass.root)?;
+                self.widgets.Children()?.Remove(&s.glass.root)?;
                 self.music = None;
             }
             (None, None) => {}
         }
 
+        if let Some(s) = &self.music {
+            self.music_visual.apply(&s.glass, st.cfg.floating.music, &st.music_widget, st.floating_keys, motion)?;
+        }
+        Ok(())
+    }
+
+    fn pinned(&self) -> bool {
+        self.music.is_some() || !self.detached.is_empty()
+    }
+
+    fn update_detached(&mut self, st: &State, motion: Motion, dirty: u32) -> Result<()> {
+        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let size = self.whole_screen();
+        for k in (0..self.detached.len()).rev() {
+            if !st.detached.get(&self.detached[k].0).is_some_and(|d| d.monitor == self.m.id) {
+                self.widgets.Children()?.Remove(&self.detached[k].1.glass.root)?;
+                self.detached.remove(k);
+            }
+        }
+        for (&i, d) in st.detached.iter().filter(|(_, d)| d.monitor == self.m.id) {
+            let what = What::Island(i);
+            let (_, s, visual) = if let Some(b) = self.detached.iter_mut().find(|b| b.0 == i) {
+                let spring = b.2.slide(&d.widget, b.1.rect.w != d.rect.w || b.1.rect.h != d.rect.h, motion);
+                b.1.update(&cx, &what, d.rect, dirty, spring)?;
+                b
+            } else {
+                let s = Surface::new(&cx, &self.style, size, &what, d.rect, (0.5, 0.5))?;
+                self.widgets.Children()?.InsertAtBottom(&s.glass.root)?;
+                s.glass.show()?;
+                self.detached.push((i, s, Default::default()));
+                self.detached.last_mut().unwrap()
+            };
+            visual.apply(&s.glass, st.cfg.floating.islands[&i].options, &d.widget, d.bright, motion)?;
+        }
         Ok(())
     }
 
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
         let music = shown.music.filter(|(id, _)| *id == self.m.id);
-        let had_music = self.music.is_some();
-        if had_music || music.is_some() {
+        let had_pins = self.pinned();
+        if self.music.is_some() || music.is_some() {
             self.update_music(st, motion, music, dirty)?;
         }
-        // A screen without a Dock has just the player. Moving across displays
-        // must also discard the source display's click region.
-        if self.music_only || (dirty == views::topic::POSITION && had_music == music.is_some()) {
-            if had_music || music.is_some() {
+        if !self.detached.is_empty() || !st.detached.is_empty() {
+            self.update_detached(st, motion, dirty)?;
+        }
+        if had_pins != self.pinned() {
+            self.mask(st);
+            if self.game_passthrough {
+                win::visible(self.input, self.pinned());
+            }
+            if self.pinned() {
+                self.raise();
+            }
+        }
+        if dirty == views::topic::POSITION {
+            if had_pins || self.pinned() {
                 self.mask(st);
             }
             return Ok(());
@@ -644,7 +713,7 @@ impl Overlay {
             && tip.is_none()
             && shown.cargo.is_none()
             && shown.held.is_none()
-            && self.music.is_none()
+            && !self.pinned()
             && self.pop.is_none()
             && self.sheet.is_none()
             && self.menu.is_none()
@@ -663,7 +732,7 @@ impl Overlay {
         let owner = |w: &What| grows_from(st, w).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
         let grown = panel.as_ref().and_then(|p| Some((owner(&p.what)?, views::size(st, &sh, self.ctx, &p.what))));
         let edge = self.edge;
-        let mut places = arrange(st, &sh, &mut self.ctx, panel.as_ref(), grown);
+        let mut places = if self.music_only { vec![] } else { arrange(st, &sh, &mut self.ctx, panel.as_ref(), grown) };
         // Adding a pin changes the width of the whole bar. Keep the switches under the pointer.
         if let Some(what @ What::Quick(Quick::Tray | Quick::Main)) = panel.as_ref().map(|p| &p.what) {
             if let Some(x) = self.surface(Slot::Bar(Island::Status)).filter(|s| s.what == *what).map(|s| s.rect.x) {
@@ -1080,8 +1149,7 @@ impl Overlay {
         (2.0 * self.scale).round().max(2.0) as i32
     }
 
-    /// Take clicks exactly where there is glass.
-    fn mask(&mut self, st: &State) {
+    fn shell_regions(&self, st: &State) -> Vec<(i32, i32, i32, i32, i32)> {
         let k = self.scale;
         let mut v: Vec<_> = vec![];
         if self.covers {
@@ -1104,9 +1172,27 @@ impl Overlay {
             let r = px(r, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.music, &self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
-            let r = px(s.rect, k);
-            v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * k) as i32));
+        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
+            v.push(self.surface_region(st, s));
+        }
+        v
+    }
+
+    fn surface_region(&self, st: &State, s: &Surface) -> (i32, i32, i32, i32, i32) {
+        let r = px(s.rect, self.scale);
+        (r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * self.scale) as i32)
+    }
+
+    /// The pinned player is independent of the Dock, including its edge hit targets.
+    fn mask(&mut self, st: &State) {
+        let mut v = if self.game_passthrough { Vec::new() } else { self.shell_regions(st) };
+        for (i, s, _) in &self.detached {
+            if st.detached.get(i).is_some_and(|d| d.widget.interactive(st.cfg.floating.islands[i].options)) {
+                v.push(self.surface_region(st, s));
+            }
+        }
+        if let Some(s) = self.music.as_ref().filter(|_| st.music_widget.interactive(st.cfg.floating.music)) {
+            v.push(self.surface_region(st, s));
         }
         if v != self.region {
             let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
@@ -1148,6 +1234,11 @@ impl Overlay {
                 out.push(Slot::Bar(*i));
             }
         }
+        for (i, s, _) in &mut self.detached {
+            if std::mem::take(&mut s.swapped) {
+                out.push(Slot::Bar(*i));
+            }
+        }
         for (slot, s) in [(Slot::Music, &mut self.music), (Slot::Pop, &mut self.pop), (Slot::Sheet, &mut self.sheet), (Slot::Menu, &mut self.menu), (Slot::Note, &mut self.note)] {
             if let Some(s) = s {
                 if std::mem::take(&mut s.swapped) {
@@ -1167,7 +1258,7 @@ impl Overlay {
             Slot::Note => self.note.as_ref(),
             Slot::Sheet => self.sheet.as_ref(),
             Slot::Pop => self.pop.as_ref(),
-            Slot::Bar(i) => self.bar.iter().find(|b| b.0 == i).map(|b| &b.1),
+            Slot::Bar(i) => self.bar.iter().find(|b| b.0 == i).map(|b| &b.1).or_else(|| self.detached.iter().find(|b| b.0 == i).map(|b| &b.1)),
         }
     }
     /// Do something to a surface that may paint.
@@ -1179,7 +1270,7 @@ impl Overlay {
             Slot::Note => self.note.as_mut(),
             Slot::Sheet => self.sheet.as_mut(),
             Slot::Pop => self.pop.as_mut(),
-            Slot::Bar(i) => self.bar.iter_mut().find(|b| b.0 == i).map(|b| &mut b.1),
+            Slot::Bar(i) => self.bar.iter_mut().find(|b| b.0 == i).map(|b| &mut b.1).or_else(|| self.detached.iter_mut().find(|b| b.0 == i).map(|b| &mut b.1)),
         }?;
         Some(f(&cx, surface))
     }
@@ -1209,16 +1300,25 @@ impl Overlay {
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
-        let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Note];
-        // An open panel covers its neighbours.
-        let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
-        slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
-        slots.push(Slot::Music);
+        let interactive = st.music_widget.interactive(st.cfg.floating.music);
+        let mut slots = Vec::new();
+        if !self.game_passthrough {
+            slots.extend([Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Note]);
+        }
+        slots.extend(self.detached.iter().filter_map(|(i, _, _)| st.detached.get(i)?.widget.interactive(st.cfg.floating.islands[i].options).then_some(Slot::Bar(*i))));
+        if interactive {
+            slots.push(Slot::Music);
+        }
+        // Match visual stacking even where a widget overlaps the Dock's edge targets.
+        if !self.game_passthrough {
+            let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
+            slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
+        }
         slots.into_iter().find_map(|s| {
             let f = self.surface(s)?;
             let below = || {
                 let What::Island(i) = f.what else { return None };
-                if !self.to_the_edge(st, i, f.rect).contains(x, y) {
+                if st.cfg.floating.detached(i) || !self.to_the_edge(st, i, f.rect).contains(x, y) {
                     return None;
                 }
                 // Out in the corner it is the button next to it that is meant.
@@ -1403,6 +1503,9 @@ impl Overlay {
     }
     /// An island rises to meet the pointer.
     pub fn lift(&self, i: Island, up: bool, motion: Motion) {
+        if self.detached.iter().any(|b| b.0 == i) {
+            return;
+        }
         let Some(s) = self.surface(Slot::Bar(i)).filter(|s| i != Island::Apps && (!up || matches!(s.what, What::Island(_)))) else { return };
         let by = if up && !motion.reduced { (3.0 * self.scale).round() } else { 0.0 };
         let _ = s.glass.lift(self.edge.inward(by), motion.follow());
@@ -1475,9 +1578,15 @@ impl Overlay {
             let _ = s.glass.press(true, None).and_then(|_| s.glass.press(false, motion.bounce()));
         }
     }
-    /// For games: not even the thread at the edge stays.
-    pub fn vanish(&self, gone: bool) {
-        win::visible(self.input, !gone);
+    pub fn pass_to_game(&mut self, st: &State, on: bool) {
+        if self.game_passthrough != on {
+            self.game_passthrough = on;
+            self.mask(st);
+            win::visible(self.input, !on || self.pinned());
+            if on && self.pinned() {
+                self.raise();
+            }
+        }
     }
 
     fn span(&mut self, deep: i32) {
@@ -1490,7 +1599,8 @@ impl Overlay {
     /// Cover no more of the screen than what is drawn needs. Whoever lets you pick a window, like the Snipping Tool,
     /// takes the topmost one under the pointer, and would find nothing but ours. Returns when to look again.
     fn fit(&mut self, now: Instant) -> Option<Instant> {
-        let open = [&self.music, &self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
+        let open = self.pinned()
+            || [&self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
             || self.bar.iter().any(|b| !matches!(b.1.what, What::Island(_)))
             || !self.leaving.is_empty()
             || !self.fading_drags.is_empty()
@@ -1523,7 +1633,13 @@ impl Overlay {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.music, &mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self
+            .bar
+            .iter_mut()
+            .map(|b| &mut b.1)
+            .chain(self.detached.iter_mut().map(|b| &mut b.1))
+            .chain([&mut self.music, &mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten())
+        {
             soon(s.tick(now));
         }
         soon(self.band.as_ref().and_then(|b| b.tick(now).ok().flatten()));
@@ -1574,7 +1690,7 @@ impl Overlay {
         if !self.out {
             self.lift_up(self.show);
         }
-        if self.music.is_some() || self.side != Side::Gone || !self.kept_off {
+        if self.pinned() || self.side != Side::Gone || !self.kept_off {
             self.lift_up(self.input);
         }
     }

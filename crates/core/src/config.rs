@@ -247,6 +247,9 @@ impl Island {
         Island::Desktops,
         Island::ShowDesktop,
     ];
+    pub fn detachable(self) -> bool {
+        self.meter() || matches!(self, Self::Pill | Self::Status | Self::Ai | Self::Github | Self::ScreenTime | Self::Wallpaper)
+    }
     /// Those that measure the computer.
     pub fn meter(self) -> bool {
         matches!(self, Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network)
@@ -326,6 +329,7 @@ pub struct Config {
     pub status: Status,
     pub pill: PillCfg,
     pub home: Home,
+    pub floating: FloatingModules,
     pub weather: WeatherCfg,
     pub search: SearchCfg,
     pub alerts: Alerts,
@@ -333,6 +337,50 @@ pub struct Config {
     pub feeds: Feeds,
     pub ai: Ai,
     pub tools: Tools,
+}
+
+/// Each detached module owns independent preferences.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloatingModules {
+    pub music: FloatingOptions,
+    pub islands: BTreeMap<Island, Detached>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Detached {
+    pub enabled: bool,
+    pub position: Option<FloatingPosition>,
+    pub options: FloatingOptions,
+}
+
+impl FloatingModules {
+    pub fn detached(&self, i: Island) -> bool {
+        self.islands.get(&i).is_some_and(|d| d.enabled)
+    }
+    pub fn options(&mut self, target: Option<Island>) -> &mut FloatingOptions {
+        match target {
+            Some(i) => &mut self.islands.entry(i).or_default().options,
+            None => &mut self.music,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloatingOptions {
+    /// Percent opacity at rest. 100 disables dimming.
+    pub idle_opacity: u8,
+    pub locked: bool,
+    pub click_through: bool,
+    pub auto_hide: bool,
+}
+
+impl Default for FloatingOptions {
+    fn default() -> Self {
+        Self { idle_opacity: 80, locked: false, click_through: false, auto_hide: false }
+    }
 }
 
 /// Something of Windows another program can stand in for.
@@ -897,7 +945,6 @@ pub struct PillCfg {
     /// Allow the local NetEase desktop player without a Windows media session.
     pub cloudmusic: bool,
     pub prefer_cloud: bool,
-    pub cloud_progress: bool,
     /// Players whose music it leaves out, by the names Windows has for them.
     pub quiet: Vec<String>,
     /// Keys for the music while it is pointed at.
@@ -1245,7 +1292,6 @@ impl Default for PillCfg {
             videos: true,
             cloudmusic: true,
             prefer_cloud: false,
-            cloud_progress: true,
             quiet: vec![],
             keys: true,
             progress: false,
@@ -1414,6 +1460,7 @@ impl Config {
             status: section(&t, "status"),
             pill: section(&t, "pill"),
             home: section(&t, "home"),
+            floating: section(&t, "floating"),
             weather: section(&t, "weather"),
             search: section(&t, "search"),
             alerts: section(&t, "alerts"),
@@ -1453,6 +1500,11 @@ impl Config {
         *size = if size.is_finite() { size.clamp(General::SIZE_MIN, General::SIZE_MAX).round() } else { 100.0 };
         self.bar.repair();
         self.home.music_scale = self.home.music_scale.clamp(75, 160);
+        self.floating.islands.retain(|i, d| {
+            d.options.idle_opacity = d.options.idle_opacity.clamp(20, 100);
+            i.detachable()
+        });
+        self.floating.music.idle_opacity = self.floating.music.idle_opacity.clamp(20, 100);
         let mut seen = std::collections::HashSet::new();
         self.quick.tiles.retain(|t| seen.insert(*t));
         if let Some(pins) = &mut self.bar.start_pins {
@@ -1530,6 +1582,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detached_options_round_trip_independently_of_placement() {
+        let old = Config::parse("[home]\nfloating_music = true\nmusic_scale = 96");
+        assert_eq!(old.floating.music, FloatingOptions::default());
+        let mut config = old.clone();
+        config.floating.music = FloatingOptions { idle_opacity: 40, locked: true, click_through: true, auto_hide: true };
+        let saved = Config::parse(&config.text().unwrap());
+        assert_eq!(saved.floating.music, config.floating.music);
+        assert_eq!(saved.reset(&["floating.music"]), old);
+    }
     #[test]
     fn games_default_to_native_start_without_changing_desktop_shortcuts() {
         let mut c = Config::parse("[general]\nwin_key = true\n[games]\nstep_aside = true\nexes = ['game.exe']");

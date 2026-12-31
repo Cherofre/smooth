@@ -115,9 +115,12 @@ pub fn decode(id: usize) -> Option<(Slot, Place)> {
 pub fn publish(a: &App) {
     let all = a.screens.iter().map(|s| {
         let mut out = Snap { origin: (s.m.x, s.m.y), ..Default::default() };
-        let slots = [Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Note, Slot::Music].into_iter().chain(s.bar.iter().map(|b| Slot::Bar(b.0)));
+        let slots = [Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Note, Slot::Music]
+            .into_iter()
+            .chain(s.bar.iter().filter(|b| s.side.shows(b.0)).map(|b| Slot::Bar(b.0)))
+            .chain(a.st.detached.iter().filter(|(_, d)| d.monitor == s.m.id && !d.widget.hidden).map(|(&i, _)| Slot::Bar(i)));
         for slot in slots {
-            let Some(f) = s.surface(slot).filter(|_| !matches!(slot, Slot::Bar(i) if !s.side.shows(i))) else { continue };
+            let Some(f) = s.surface(slot) else { continue };
             let group = surface_no(slot) << 20 | GROUP;
             let px = |r: Rect| crate::surface::px(r, s.scale);
             let node = Node { id: group, parent: 0, name: crate::views::title(&a.st, &f.what), role: None, r: px(f.rect), value: 0.0, text: None, secret: false, hidden: false };

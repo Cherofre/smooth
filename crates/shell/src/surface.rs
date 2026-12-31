@@ -587,7 +587,7 @@ impl Page {
             }
         }
         // An island a little different: the new picture is there before the old one goes, so what is in both does not move.
-        let soft = swap && matches!(w, What::Island(_)) && !cx.motion.content_in().is_zero();
+        let soft = swap && matches!(w, What::Island(_) | What::FloatingMusic) && !cx.motion.content_in().is_zero();
         if soft {
             let new = cx.gfx.layer()?;
             self.root.Children()?.InsertAbove(&new.visual, &self.chrome.visual)?;

@@ -26,6 +26,9 @@ impl<K: Hash + Eq> Blinks<K> {
         self.0.retain(|_, b| now.duration_since(b.0) < REST);
         !self.0.is_empty()
     }
+    pub fn clear(&mut self, icon: &K) {
+        self.0.remove(icon);
+    }
     pub fn on(&self, icon: &K) -> bool {
         self.0.get(icon).is_some_and(|b| b.1)
     }
@@ -34,6 +37,19 @@ impl<K: Hash + Eq> Blinks<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clearing_one_icon_allows_a_new_burst() {
+        let (mut b, now) = (Blinks::default(), Instant::now());
+        for i in [1, 2] {
+            assert!(!b.blank(i, now));
+            assert!(b.blank(i, now));
+        }
+        b.clear(&1);
+        assert!(!b.on(&1) && b.on(&2));
+        assert!(!b.blank(1, now));
+        assert!(b.blank(1, now));
+    }
+
     #[test]
     fn going_blank_twice_is_blinking_and_is_told_once() {
         let (mut b, start) = (Blinks::default(), Instant::now());

@@ -406,21 +406,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "pill.brightness",
             "pill.changes",
         ],
-        Page::Music => &[
-            "pill.videos",
-            "pill.cloudmusic",
-            "pill.prefer_cloud",
-            "pill.cloud_progress",
-            "home.media",
-            "home.floating_music",
-            "home.music_scale",
-            "pill.music",
-            "pill.keys",
-            "pill.progress",
-            "pill.player",
-            "pill.lyrics",
-            "home.new_songs",
-        ],
+        Page::Music => &["pill.videos", "pill.cloudmusic", "pill.prefer_cloud", "home.media", "pill.music", "pill.keys", "pill.progress", "pill.player", "pill.lyrics", "home.new_songs"],
         Page::Apps => &[
             "bar.icon_size",
             "bar.magnify",
@@ -915,7 +901,6 @@ fn music(l: &mut List) {
     l.toggle(label("Recognize the desktop player"), label("Use the window title when Windows has no NetEase session"), cfg.pill.cloudmusic, |c| c.pill.cloudmusic ^= true);
     if cfg.pill.cloudmusic {
         l.toggle(label("Prefer NetEase Cloud Music"), label("You can still choose another player on the music card"), cfg.pill.prefer_cloud, |c| c.pill.prefer_cloud ^= true);
-        l.toggle(label("Estimate progress"), label("Use the last local start time and duration. Seeking can shift lyrics."), cfg.pill.cloud_progress, |c| c.pill.cloud_progress ^= true);
     }
     l.section(tr("Pill"));
     l.toggle(label("Show music in the pill"), "", cfg.pill.music, |c| c.pill.music ^= true);
@@ -928,36 +913,6 @@ fn music(l: &mut List) {
     }
     l.section(tr("Home panel"));
     l.toggle(label("Show the music card"), "", cfg.home.media, |c| c.home.media ^= true);
-    if cfg.home.media {
-        l.toggle(tr("Floating music player"), label("Drag the cover or title to another screen"), cfg.home.floating_music, |c| c.home.floating_music ^= true);
-        if cfg.home.floating_music {
-            if st.displays.len() > 1 {
-                let saved = cfg.home.music_position.as_ref();
-                let current = saved.and_then(|p| st.displays.iter().find(|d| d.key == p.monitor || d.device == p.monitor)).map_or(st.main, |d| d.monitor);
-                let name = st.displays.iter().find(|d| d.monitor == current).map_or("", |d| d.name.as_str());
-                let choices = st
-                    .displays
-                    .iter()
-                    .enumerate()
-                    .map(|(n, d)| {
-                        let monitor = d.key.clone();
-                        let change: Change = Rc::new(move |cfg| {
-                            let (x, y) = cfg.home.music_position.as_ref().map_or((u16::MAX, 0), |p| (p.x, p.y));
-                            cfg.home.music_position = Some(smooth_core::config::FloatingPosition { monitor: monitor.clone(), x, y });
-                        });
-                        ((n + 1).to_string(), d.monitor == current, Act::Set(change))
-                    })
-                    .collect::<Vec<_>>();
-                l.choose(label("Player screen"), name, &choices);
-            }
-            let size = cfg.home.music_scale;
-            l.pick(
-                &format!("{}  {size}%", label("Player size")),
-                label("Drag a bottom corner or use Ctrl + wheel"),
-                picks!(size, home.music_scale; "80%" => 80, "100%" => 100, "125%" => 125, "150%" => 150),
-            );
-        }
-    }
 }
 
 fn apps(l: &mut List) {
@@ -1498,6 +1453,10 @@ mod tests {
             "general.welcomed",
             "games.exes",
             "home.music_position",
+            "home.floating_music",
+            "home.music_scale",
+            "floating.music",
+            "floating.islands",
             "bar.pins",
             "bar.start_pins",
             "bar.hidden_apps",

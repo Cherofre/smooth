@@ -193,6 +193,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
         What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Player => ("player".into(), (st.tab == Tab::Lyrics).to_string()),
+        What::FloatingMusic => ("floating".into(), if st.floating_keys { "keys".into() } else { String::new() }),
         What::Clips => (format!("clips{}", st.peek), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
         What::Start => (format!("start{}", st.draft(Field::Search).trim().is_empty()), String::new()),
@@ -335,6 +336,11 @@ mod tests {
         let pill = |st: &State, monitor| key(st, &What::Island(smooth_core::config::Island::Pill), monitor);
         st.track = Some(crate::state::tests::track("player", true));
         let plain = pill(&st, 1);
+        let player = key(&st, &What::FloatingMusic, 1);
+        st.floating_keys = true;
+        assert_eq!(change(&player, &key(&st, &What::FloatingMusic, 1)), Change::Content);
+        assert_eq!(change(&plain, &pill(&st, 1)), Change::InPlace);
+        st.floating_keys = false;
         st.keys = Some(Keys { monitor: 1, width: 200.0, hold: false });
         assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::Content, Change::InPlace));
         // The words take the place of the title, and that of the next line is no news.

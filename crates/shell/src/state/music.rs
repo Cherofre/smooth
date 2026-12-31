@@ -12,7 +12,6 @@ pub struct MusicClicks {
     pub pending: Option<os::media::Cmd>,
     skip: Option<Instant>,
     toggle: Option<Instant>,
-    pub timing_attempts: u8,
 }
 
 impl MusicClicks {
@@ -209,7 +208,6 @@ impl State {
             return false;
         }
         self.music_clicks.pending = None;
-        self.music_clicks.timing_attempts = 0;
         self.track = Some(os::media::Track {
             app: id,
             title,

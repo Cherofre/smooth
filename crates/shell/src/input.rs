@@ -66,8 +66,10 @@ pub enum Grab {
     Island(Island, f32),
     /// A detached player. Keep its last saved position intact until release.
     Music {
+        target: Option<Island>,
         win: isize,
         grip: player::Grip,
+        button: player::DragButton,
         preview: Option<player::Placement>,
     },
     /// A window hanging on the pointer by its picture.
@@ -141,8 +143,17 @@ impl App {
         match e {
             // The pointer has not moved then, only what is under it.
             Ev::Move(..) | Ev::Leave(_) if self.finger.is_some() => {}
-            Ev::Move(h, x, y) => {
+            Ev::Move(h, x, y, down) => {
                 self.touched = None;
+                if let Grab::Music { win, button, .. } = &mut self.grab {
+                    if down {
+                        *button = player::DragButton::down(Instant::now());
+                    } else if !self.run.hands_off {
+                        // The release was outside the small input window.
+                        let source = *win;
+                        return self.release(source, Button::Left, self.last.0, self.last.1);
+                    }
+                }
                 self.moved(h, x, y)
             }
             Ev::Leave(h) => {
@@ -161,7 +172,7 @@ impl App {
             // Letting go ourselves also reports this, perhaps after the next press.
             // A non-activating window can lose capture at the monitor boundary.
             // The short-lived drag timer still follows the physical button.
-            Ev::Lost if matches!(self.grab, Grab::Music { .. }) && !self.run.hands_off => self.follow_music(),
+            Ev::Lost if matches!(self.grab, Grab::Music { .. }) && !self.run.hands_off && self.finger.is_none() => self.follow_music(),
             Ev::Lost if !win::captured() => self.let_go(),
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
             Ev::Touch(h, t, x, y) => self.touch(h, t, x, y),
@@ -204,9 +215,20 @@ impl App {
         if matches!(self.grab, Grab::Window) {
             return self.haul();
         }
-        if let Grab::Music { win, grip, .. } = self.grab {
-            if let Some(position) = self.music_drop(grip, sx, sy) {
-                self.grab = Grab::Music { win, grip, preview: Some(position) };
+        // A click keeps its ordinary action until it turns into a drag.
+        if let Grab::Press { slot: Slot::Bar(i), place, x, y, button: Button::Left, .. } = self.grab {
+            let (a, b) = self.screens[n].desktop_point(sx, sy);
+            if self.st.cfg.floating.detached(i) && (x - a).hypot(y - b) > 5. && !self.st.cfg.floating.islands[&i].options.locked {
+                self.squeeze(n, Slot::Bar(i), false);
+                self.feel(n, Slot::Bar(i), place, None);
+                self.begin_float_drag(n, Some(i), x, y);
+            }
+        }
+        if let Grab::Music { target, grip, .. } = self.grab {
+            if let Some(position) = self.music_drop(target, grip, sx, sy) {
+                if let Grab::Music { preview, .. } = &mut self.grab {
+                    *preview = Some(position);
+                }
                 self.dirty |= topic::POSITION;
             }
             return;
@@ -417,7 +439,7 @@ impl App {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).filter(|(s, _)| self.modal_allows(*s)).map(|(s, p)| (win, s, p));
         let corner = match (hit, at) {
-            (Some((_, Slot::Music, None)), Some((x, y))) => self.screens[n].surface(Slot::Music).map_or(0, |s| player::corner(s.rect, x, y)),
+            (Some((_, Slot::Music, None)), Some((x, y))) if !self.st.cfg.floating.music.locked => self.screens[n].surface(Slot::Music).map_or(0, |s| player::corner(s.rect, x, y)),
             _ => 0,
         };
         win::resize_cursor(corner);
@@ -440,6 +462,9 @@ impl App {
             return;
         }
         let was = std::mem::replace(&mut self.hover, hit);
+        if [was, hit].into_iter().flatten().any(|(_, slot, _)| matches!(slot,Slot::Bar(i) if self.st.cfg.floating.detached(i))) {
+            self.dirty |= topic::POSITION;
+        }
         self.media_keys();
         // Another surface than before: that one loses its highlight.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
@@ -671,16 +696,32 @@ impl App {
     /// A non-activating window can miss moves and the button-up outside its region.
     /// Check only during a drag, without taking focus from the user's application.
     pub fn follow_music(&mut self) {
-        let Grab::Music { win, .. } = self.grab else { return };
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
         let (sx, sy) = self.pointer();
+        let Grab::Music { win, button, .. } = &mut self.grab else { return };
+        let win = *win;
         let primary = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
-        if unsafe { GetAsyncKeyState(primary.0 as i32) } >= 0 {
-            self.release(win, Button::Left, sx, sy);
+        let held = unsafe { GetAsyncKeyState(primary.0 as i32) } < 0;
+        let moved = (sx, sy) != self.last;
+        if !button.follow(Instant::now(), held, moved, win::captured()) {
+            self.release(win, Button::Left, self.last.0, self.last.1);
         } else {
-            if (sx, sy) != self.last {
+            if moved {
                 self.moved(win, sx, sy);
             }
+            self.after(Tick::MusicDrag, 16);
+        }
+    }
+
+    fn begin_float_drag(&mut self, n: usize, target: Option<Island>, x: f32, y: f32) {
+        let screen = &self.screens[n];
+        let Some(s) = screen.surface(target.map_or(Slot::Music, Slot::Bar)) else { return };
+        let r = s.rect;
+        let grip = if target.is_some() { player::Grip::Move((x - r.x) / r.w, (y - r.y) / r.h) } else { player::Grip::at(r, x, y, screen.m.id) };
+        win::capture(Some(screen.input));
+        self.grab = Grab::Music { target, win: screen.input, button: player::DragButton::down(Instant::now()), grip, preview: None };
+        self.hide_tip();
+        if !self.run.hands_off && self.finger.is_none() {
             self.after(Tick::MusicDrag, 16);
         }
     }
@@ -743,20 +784,32 @@ impl App {
             }
             return;
         };
+        let floating = match slot {
+            Slot::Music => Some(None),
+            Slot::Bar(i) if self.st.cfg.floating.detached(i) && self.is_island(n, slot) => Some(Some(i)),
+            _ => None,
+        };
+        if button == Button::Right {
+            let menu = match (floating, slot) {
+                (Some(target), _) => Some(Menu::Floating(target)),
+                (_, Slot::Bar(i)) if i.detachable() && self.is_island(n, slot) && spot.is_none_or(|(s, _)| matches!(s.alt, Act::None | Act::Open(What::Menu(Menu::Bar)))) => Some(Menu::Module(i)),
+                _ => None,
+            };
+            if let Some(menu) = menu {
+                return self.open_menu(What::Menu(menu), self.screens[n].m.id, x, y);
+            }
+        }
         if let Some(d) = self.screens[n].edge(slot, x, y).filter(|_| button == Button::Left) {
             win::capture(Some(h));
             self.grab = Grab::Scroll(slot, d);
             return self.scroll_to(n, slot, y - d);
         }
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
-            if slot == Slot::Music && button == Button::Left {
-                if let Some(s) = self.screens[n].surface(slot) {
-                    win::capture(Some(h));
+            if let (Some(target), Button::Left) = (floating, button) {
+                let locked = target.map_or(self.st.cfg.floating.music.locked, |i| self.st.cfg.floating.islands[&i].options.locked);
+                if !locked {
                     self.last = (sx, sy);
-                    self.grab = Grab::Music { win: h, grip: player::Grip::at(s.rect, x, y, self.screens[n].m.id), preview: None };
-                    if !self.run.hands_off {
-                        self.after(Tick::MusicDrag, 16);
-                    }
+                    self.begin_float_drag(n, target, x, y);
                 }
                 return;
             }
@@ -927,14 +980,18 @@ impl App {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Music { grip, preview, .. } => {
+            Grab::Music { target, grip, preview, .. } => {
                 self.cancel(Tick::MusicDrag);
                 win::resize_cursor(0);
                 if button == Button::Left {
-                    if let Some(position) = self.music_drop(grip, sx, sy).or(preview) {
+                    if let Some(position) = self.music_drop(target, grip, sx, sy).or(preview) {
                         self.set(|c| {
-                            c.home.music_position = Some(position.pos);
-                            c.home.music_scale = position.scale;
+                            if let Some(i) = target {
+                                c.floating.islands.entry(i).or_default().position = Some(position.pos);
+                            } else {
+                                c.home.music_position = Some(position.pos);
+                                c.home.music_scale = position.scale;
+                            }
                         });
                     }
                 }
@@ -1135,7 +1192,7 @@ impl App {
     }
     /// Can this island be dragged now? The settings may stay open meanwhile: they are what says that it can.
     fn can_drag(&self, n: usize, i: Island) -> bool {
-        !self.st.cfg.bar.locked && self.screens[n].side == Side::Here && self.is_island(n, Slot::Bar(i)) && (self.soft || self.panel().is_none_or(in_the_middle))
+        !self.st.cfg.floating.detached(i) && !self.st.cfg.bar.locked && self.screens[n].side == Side::Here && self.is_island(n, Slot::Bar(i)) && (self.soft || self.panel().is_none_or(in_the_middle))
     }
     /// Take an island that was pressed at `px`; it stays under the pointer the way it was taken.
     fn take_island(&mut self, n: usize, i: Island, px: f32, x: f32) {
@@ -1194,7 +1251,10 @@ impl App {
         if !self.modal_allows(slot) {
             return;
         }
-        if slot == Slot::Music && win::held(VK_CONTROL) && matches!(self.grab, Grab::None) {
+        if slot == Slot::Music && (win::held(VK_CONTROL) || self.st.music_widget.ctrl) && matches!(self.grab, Grab::None) {
+            if self.st.cfg.floating.music.locked {
+                return;
+            }
             let steps = self.steps.turn(turn.delta, turn.fine, Instant::now());
             if steps != 0 {
                 self.set(|c| c.home.music_scale = (c.home.music_scale as i32 + 5 * steps).clamp(75, 160) as u16);

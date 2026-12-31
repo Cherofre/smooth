@@ -281,9 +281,13 @@ pub fn floating_music(ui: &mut Ui) {
         ui.picture(&IconRef::App(t.app.clone()), cover.center(30.0 * k, 30.0 * k));
     }
     a.cut_left(11.0 * k);
-    let pin = a.cut_right(30.0 * k).center(28.0 * k, 28.0 * k);
-    let keys = a.cut_right(108.0 * k);
-    a.cut_right(8.0 * k);
+    // Hidden controls reserve neither title space nor mouse targets.
+    let controls = st.floating_keys.then(|| {
+        let pin = a.cut_right(30.0 * k).center(28.0 * k, 28.0 * k);
+        let keys = a.cut_right(108.0 * k);
+        a.cut_right(8.0 * k);
+        (pin, keys)
+    });
     let title = rect(a.x, a.y + 2.0 * k, a.w, 22.0 * k);
     let style = Ui::style(14.0 * k, 600, c.text, Align::Left);
     if st.cfg.look.marquee && st.moves() && !st.saving() && ui.p.measure(&t.title, 14.0 * k, 600) > title.w {
@@ -297,6 +301,7 @@ pub fn floating_music(ui: &mut Ui) {
     } else {
         ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, byline, 12.0 * k, 400, c.dim);
     }
+    let Some((pin, keys)) = controls else { return };
     let [prev, toggle, next] = music_commands(st);
     if st.cloud.is_some() && st.has_sessions {
         ui.icon_button(
@@ -309,6 +314,9 @@ pub fn floating_music(ui: &mut Ui) {
         transport_at_scale(ui, keys, t.playing, [prev, toggle, next], k);
     }
     music_pin(ui, pin);
+    if st.cfg.floating.music.locked {
+        return;
+    }
     // A small diagonal grip, clear of the unpin button and rounded corner.
     for (x, y) in [(19.0, 6.0), (14.5, 10.5), (10.0, 15.0)] {
         ui.p.circle(area.right() - x * k, area.bottom() - y * k, 1.1 * k, c.dim.alpha(0.72));
@@ -323,6 +331,9 @@ fn media(ui: &mut Ui, r: Rect) {
         Act::App(id) => Act::Playing(id),
         other => other,
     });
+    let first = ui.out.spots.len();
+    let background = ui.spot(r, tr("Floating music player"), 0., Act::None);
+    background.glow = None;
     ui.wash(r, 18.0, tint, 0.07);
     let mut a = r.inset(12.0, 12.0);
     let cover = a.cut_left(92.0);
@@ -390,10 +401,7 @@ fn media(ui: &mut Ui, r: Rect) {
     if t.duration > 0.0 {
         // A song runs from left to right in every language.
         let mut ends = [now, t.duration].map(|s| countdown(s as i64));
-        if t.sources == 0 {
-            ends[0].insert(0, '≈');
-        }
-        let w = ui.p.measure(&ends[1], 11.5, 400) + if t.sources == 0 { 22.0 } else { 10.0 };
+        let w = ui.p.measure(&ends[1], 11.5, 400) + 10.;
         if st.rtl {
             ends.reverse();
         }
@@ -422,6 +430,9 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     keys.cut_left(18.0);
     loudness(ui, keys, &t.app);
+    for s in &mut ui.out.spots[first..] {
+        s.alt = Act::Open(What::Menu(Menu::MusicCard));
+    }
 }
 
 /// The volume of the program that plays, not of the computer.

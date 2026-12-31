@@ -5,6 +5,37 @@ use crate::overlay::Overlay;
 use crate::state::State;
 use smooth_core::config::FloatingPosition;
 use smooth_core::Rect;
+use std::time::{Duration, Instant};
+
+/// A background window can receive WM_LBUTTONDOWN while GetAsyncKeyState
+/// returns zero for the entire drag (e.g. an elevated game in the foreground).
+/// Only positive samples confirm a hold. Mouse messages carry the actual button
+/// state. Bridge brief gaps when a fast pointer outruns the player or changes
+/// monitors, but never keep following indefinitely if an up message goes missing.
+pub struct DragButton {
+    confirmed: Instant,
+    gap: Option<Instant>,
+}
+
+impl DragButton {
+    pub(super) fn down(now: Instant) -> Self {
+        Self { confirmed: now, gap: None }
+    }
+
+    pub(super) fn follow(&mut self, now: Instant, held: bool, moved: bool, captured: bool) -> bool {
+        if held {
+            *self = Self::down(now);
+            return true;
+        }
+        if moved || !captured {
+            self.gap.get_or_insert(now);
+        }
+        match self.gap {
+            Some(start) => now.duration_since(start) < Duration::from_millis(160),
+            None => now.duration_since(self.confirmed) < Duration::from_secs(10),
+        }
+    }
+}
 
 pub struct Placement {
     pub pos: FloatingPosition,
@@ -71,9 +102,20 @@ impl Grip {
 }
 
 impl App {
-    pub(super) fn music_drop(&self, grip: Grip, sx: i32, sy: i32) -> Option<Placement> {
+    pub(super) fn music_drop(&self, target: Option<smooth_core::config::Island>, grip: Grip, sx: i32, sy: i32) -> Option<Placement> {
         let screen = self.screens.iter().find(|s| grip.targets(&s.m, sx, sy))?;
-        if self.game || !self.st.floating_music() {
+        if let Some(i) = target {
+            let d = self.st.cfg.floating.islands.get(&i)?;
+            if !d.enabled || d.options.locked {
+                return None;
+            }
+            let Grip::Move(u, v) = grip else { return None };
+            let (x, y) = screen.desktop_point(sx, sy);
+            let key = self.st.displays.iter().find(|d| d.monitor == screen.m.id).map_or(&screen.m.name, |d| &d.key);
+            let size = crate::views::bar::size(&self.st, &self.gfx.shared, screen.ctx, i);
+            return Some(Placement { pos: dragged(screen.ctx, &self.st, size, key, x - u * size.0, y - v * size.1), scale: 100 });
+        }
+        if !self.st.floating_music() || self.st.cfg.floating.music.locked {
             return None;
         }
         Some(grip.place(screen, &self.st, sx, sy))
@@ -86,6 +128,25 @@ mod tests {
     use crate::{layout::floating, ui::Ctx};
     use smooth_core::rect;
     use smooth_platform::util::{Monitor, SystemLook};
+
+    #[test]
+    fn a_zero_poll_does_not_drop_the_player_over_an_elevated_window() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut button = DragButton::down(start);
+        assert!(button.follow(at(16), false, false, true));
+        assert!(button.follow(at(500), false, false, true));
+        assert!(button.follow(at(516), false, true, true));
+        // Leaving the source window can briefly lose both capture and messages.
+        assert!(button.follow(at(548), false, true, false));
+        button = DragButton::down(at(580));
+        assert!(button.follow(at(830), false, false, true));
+        // Never chase the pointer when the release happened outside Smooth.
+        assert!(button.follow(at(850), false, true, true));
+        assert!(!button.follow(at(1030), false, true, true));
+        assert!(button.follow(at(1100), true, true, false));
+        assert!(!button.follow(at(12000), false, false, true));
+    }
 
     #[test]
     fn move_across_offset_displays_and_resize_on_either_side() {

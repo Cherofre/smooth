@@ -292,6 +292,9 @@ impl App {
                 util::thread("empty bin", util::empty_recycle_bin);
             }
             Act::Hush(id, flash) => {
+                if flash && !self.st.cfg.alerts.no_flash.contains(&id) {
+                    self.acknowledge_app(&id);
+                }
                 if self.st.toast.as_ref().is_some_and(|t| self.st.sender(&t.note) == id) {
                     self.st.toast = None;
                     self.dirty |= topic::NOTES;
@@ -928,6 +931,9 @@ impl App {
         }
     }
     fn dismiss(&mut self, id: u32) {
+        if let Some(app) = self.st.toast.as_ref().filter(|t| t.note.id == id && (t.to == To::Flash || crate::wecom::local(&t.note))).map(|t| t.note.aumid.clone()) {
+            self.acknowledge_app(&app);
+        }
         // Windows may have filed the message of a tray icon under a number of its own.
         let shown = self.st.toast.as_ref().map(|t| &t.note).filter(|n| n.id == 0 && id == 0);
         if let Some(filed) = shown.and_then(|c| self.st.notes.iter().find(|n| self.st.same_message(c, n))).map(|n| n.id) {

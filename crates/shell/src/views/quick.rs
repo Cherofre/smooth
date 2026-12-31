@@ -89,7 +89,7 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
         // It hangs on the pointer, and this is where it would go.
         ui.p.fill(q.center(26.0, 26.0), 9.0, ui.c.track);
     } else {
-        let dim = ui.st.tray[i].dim || (ui.st.tray_dim && ui.st.tray_alerts.get(&key).is_some_and(|end| *end > std::time::Instant::now()));
+        let dim = ui.st.tray[i].dim || (ui.st.tray_dim && ui.st.tray_alerts.get(&ui.st.tray[i].identity()).is_some_and(|end| *end > std::time::Instant::now()));
         let name = format!("tray:{i}");
         let image = q.center(16.0, 16.0);
         if let Some(b) = ui.st.icon(&name) {

@@ -77,11 +77,12 @@ impl Signals {
         for i in icons.iter().filter(|i| i.available() && (!i.pin_key.starts_with("app:") || i.pin_key.starts_with("app:wxwork:"))) {
             let Some(before) = old.iter().find(|o| o.hwnd == i.hwnd && o.uid == i.uid && o.pin_key == i.pin_key && o.available()) else { continue };
             let (Some(a), Some(b)) = (&before.image, &i.image) else { continue };
-            if Arc::ptr_eq(a, b) && i.dim == before.dim {
+            // Restoring the normal frame ends a blink, it never starts one.
+            if before.dim || (!i.dim && Arc::ptr_eq(a, b)) {
                 continue;
             }
             let Some(path) = i.exe.as_deref().map(str::to_owned).or_else(|| util::process_path(tray::owner_pid(i))).filter(|s| client(s)) else { continue };
-            if i.dim != before.dim || self.changed(i.hwnd, i.uid, now, a, b) {
+            if i.dim || self.changed(i.hwnd, i.uid, now, a, b) {
                 return Some(path);
             }
         }
@@ -156,7 +157,7 @@ mod tests {
         assert!(events.tray(std::slice::from_ref(&a), std::slice::from_ref(&b), now).is_some());
         assert!(events.begins(Source::Tray, now));
         events.shown(now);
-        assert!(events.tray(&[b], &[a], now).is_some());
+        assert!(events.tray(&[b], &[a], now).is_none());
         assert!(!events.begins(Source::Tray, now + Duration::from_millis(400)));
     }
 

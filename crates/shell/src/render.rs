@@ -231,8 +231,9 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 What::Island(Island::Pill)
             }
         }
-        "floating-music" => {
+        "floating-music" | "floating-music-keys" => {
             st.cfg.home.floating_music = true;
+            st.floating_keys = name == "floating-music-keys";
             What::FloatingMusic
         }
         "month" => {
@@ -507,6 +508,11 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu-screens" => What::Menu(Menu::Screens),
         "menu-power" => What::Menu(Menu::Power),
         "menu-bar" => What::Menu(Menu::Bar),
+        "menu-clock" => What::Menu(Menu::Module(Island::Status)),
+        "menu-pill" => What::Menu(Menu::Module(Island::Pill)),
+        "menu-detached" => What::Menu(Menu::Floating(Some(Island::Pill))),
+        "menu-player" => What::Menu(Menu::Floating(None)),
+        "menu-opacity" => What::Menu(Menu::Opacity(None)),
         "menu-date" => What::Menu(Menu::Date),
         "menu-keyboard" => What::Menu(Menu::Keyboard),
         "menu-drive" => What::Menu(Menu::Drive),
@@ -1004,6 +1010,11 @@ fn floating_player_hit_regions() -> Result<()> {
     let mut shown = Shown { music: Some((1, r)), ..Default::default() };
     screen.refresh(&st, motion, &shown, topic::ALL)?;
     assert_eq!(screen.hit(&st, r.x + 80.0, r.cy()), Some((Slot::Music, None)));
+    for x in [232.0, 270.0, 308.0, 339.0] {
+        assert_eq!(screen.hit(&st, r.x + x, r.cy()), Some((Slot::Music, None)));
+    }
+    st.floating_keys = true;
+    screen.refresh(&st, motion, &shown, topic::POSITION)?;
     for (x, cmd) in [(232.0, Cmd::Prev), (270.0, Cmd::Toggle), (308.0, Cmd::Next)] {
         let (slot, place) = screen.hit(&st, r.x + x, r.cy()).unwrap();
         assert_eq!(slot, Slot::Music);
@@ -1011,12 +1022,13 @@ fn floating_player_hit_regions() -> Result<()> {
     }
     // The compositor crops the drawing window to the Dock on idle frames.
     // A live player (including one on a display with no Dock) must remain inside.
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GetWindowRect, GWL_EXSTYLE, WS_EX_TOPMOST};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GetWindowRect, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOPMOST};
     let visible = |overlay: &Overlay, area: Rect| {
         let mut rect = windows::Win32::Foundation::RECT::default();
         unsafe {
             GetWindowRect(os::util::hwnd(overlay.show), &mut rect).unwrap();
             for win in [overlay.show, overlay.input] {
+                assert!(IsWindowVisible(os::util::hwnd(win)).as_bool());
                 assert_ne!(GetWindowLongW(os::util::hwnd(win), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
             }
         }
@@ -1025,6 +1037,45 @@ fn floating_player_hit_regions() -> Result<()> {
     };
     screen.tick(Instant::now());
     visible(&screen, r);
+    // On the game's monitor the entire input window must shrink to the player.
+    // Moving it to another monitor must release the game's screen completely.
+    let player_only = |overlay: &Overlay, area: Rect| {
+        visible(overlay, area);
+        let mut input = windows::Win32::Foundation::RECT::default();
+        unsafe { GetWindowRect(os::util::hwnd(overlay.input), &mut input).unwrap() };
+        let (m, k) = (&overlay.m, overlay.scale);
+        // Glass edges land on the nearest device pixel at fractional DPI.
+        let pixel = |v: f32| (v * k).round() as i32;
+        assert_eq!((input.left - m.x, input.top - m.y), (pixel(area.x), pixel(area.y)));
+        assert_eq!((input.right - m.x, input.bottom - m.y), (pixel(area.right()), pixel(area.bottom())));
+    };
+    screen.pass_to_game(&st, true);
+    screen.keep_off(&st, true);
+    screen.tick(Instant::now() + std::time::Duration::from_secs(1));
+    player_only(&screen, r);
+    assert_eq!(screen.hit(&st, r.cx(), r.cy()), Some((Slot::Music, None)));
+    assert!(screen.hit(&st, screen.ctx.w / 2.0, screen.ctx.h - 1.0).is_none());
+    // Transparent glass must also leave the native hit region. Ctrl restores only this widget.
+    st.cfg.floating.music.click_through = true;
+    st.floating_keys = false;
+    screen.refresh(&st, motion, &shown, topic::POSITION)?;
+    assert!(screen.hit(&st, r.cx(), r.cy()).is_none());
+    assert_eq!(screen.input_bounds, (0, 0, 1, 1));
+    let opacity = |s: &Overlay| s.surface(Slot::Music).unwrap().glass.root.Opacity().unwrap();
+    assert!((opacity(&screen) - 0.8).abs() < 0.01);
+    st.music_widget.ctrl = true;
+    st.floating_keys = true;
+    screen.refresh(&st, motion, &shown, topic::POSITION)?;
+    player_only(&screen, r);
+    assert_eq!(opacity(&screen), 1.0);
+    st.music_widget.hidden = true;
+    screen.refresh(&st, motion, &shown, topic::POSITION)?;
+    assert!(screen.hit(&st, r.cx(), r.cy()).is_none());
+    assert_eq!(screen.input_bounds, (0, 0, 1, 1));
+    st.music_widget = Default::default();
+    st.cfg.floating.music = Default::default();
+    screen.refresh(&st, motion, &shown, topic::POSITION)?;
+    player_only(&screen, r);
     let mut extra = Overlay::new(&gfx, &st, &os::util::Monitor { id: 2, name: "left".into(), x: -21920, y: -19635, w: 1920, h: 1080, scale: 1.0, primary: false }, true, false)?;
     extra.music_only = true;
     screen.step_aside(&st, motion, Side::Gone, None);
@@ -1036,6 +1087,7 @@ fn floating_player_hit_regions() -> Result<()> {
         extra.refresh(&st, motion, &shown, topic::POSITION)?;
         extra.tick(Instant::now());
         visible(&extra, target);
+        assert!(!unsafe { IsWindowVisible(os::util::hwnd(screen.input)) }.as_bool());
         assert!(extra.bar.is_empty());
         assert!(screen.hit(&st, r.cx(), r.cy()).is_none());
         let k = target.w / 364.0;
@@ -1043,6 +1095,11 @@ fn floating_player_hit_regions() -> Result<()> {
         assert_eq!(slot, Slot::Music);
         assert!(matches!(extra.spot(slot, place.unwrap()).unwrap().0.act, Act::Media(Cmd::Toggle)));
         assert_eq!(extra.hit(&st, target.right() - 12.0 * k, target.bottom() - 11.0 * k), Some((Slot::Music, None)));
+        st.floating_keys = false;
+        extra.refresh(&st, motion, &shown, topic::POSITION)?;
+        assert_eq!(extra.hit(&st, target.x + 270.0 * k, target.cy()), Some((Slot::Music, None)));
+        assert_eq!(extra.surface(Slot::Music).unwrap().rect, target);
+        st.floating_keys = true;
     }
     extra.step_aside(&st, motion, Side::Gone, None);
     screen.step_aside(&st, motion, Side::Panel, None);
@@ -1052,6 +1109,8 @@ fn floating_player_hit_regions() -> Result<()> {
     assert!(extra.surface(Slot::Music).is_none());
     screen.refresh(&st, motion, &shown, topic::POSITION)?;
     assert!(screen.hit(&st, r.cx(), r.cy()).is_none());
+    screen.tick(Instant::now());
+    player_only(&screen, moved);
     let (slot, place) = screen.hit(&st, moved.right() - 25.0, moved.cy()).unwrap();
     let Act::Set(unpin) = &screen.spot(slot, place.unwrap()).unwrap().0.act else { panic!("expected unpin") };
     unpin(&mut st.cfg);
@@ -1060,6 +1119,109 @@ fn floating_player_hit_regions() -> Result<()> {
     screen.step_aside(&st, motion, Side::Gone, None);
     screen.refresh(&st, motion, &shown, topic::ALL)?;
     assert!(screen.hit(&st, moved.cx(), moved.cy()).is_none());
+    assert!(!unsafe { IsWindowVisible(os::util::hwnd(screen.input)) }.as_bool());
+    screen.pass_to_game(&st, false);
+    assert!(unsafe { IsWindowVisible(os::util::hwnd(screen.input)) }.as_bool());
+
+    // Drive the real menu, including on a display without its own Dock.
+    use crate::overlay::Panel;
+    let original = st.islands_on(1).collect::<Vec<_>>();
+    screen.step_aside(&st, motion, Side::Here, None);
+    shown.menu = Some(Panel { what: What::Menu(Menu::Module(Island::Pill)), monitor: 1, from: rect(500., 400., 0., 0.) });
+    screen.refresh(&st, motion, &shown, topic::ALL)?;
+    let first = |s: &Overlay| {
+        let r = s.surface(Slot::Menu).unwrap().rect;
+        let (slot, p) = s.hit(&st, r.cx(), r.y + 24.).unwrap();
+        assert_eq!(slot, Slot::Menu);
+        s.spot(slot, p.unwrap()).unwrap().0.act.clone()
+    };
+    let Act::Set(detach) = first(&screen) else { panic!("Missing detach command") };
+    detach(&mut st.cfg);
+    assert!(st.cfg.floating.detached(Island::Pill));
+    assert!(!st.islands_on(1).any(|i| i == Island::Pill));
+    let mut prefs = st.cfg.floating.islands[&Island::Pill].clone();
+    prefs.options.auto_hide = true;
+    prefs.position.as_mut().unwrap().monitor = "left".into();
+    st.cfg.floating.islands.insert(Island::Pill, prefs.clone());
+    st.cfg.floating.options(Some(Island::Status)).locked = true;
+    let restored = Config::parse(&st.cfg.text().unwrap());
+    assert_eq!(restored.floating, st.cfg.floating);
+    assert!(!prefs.options.locked && !restored.floating.music.locked);
+    shown.menu = None;
+    screen.refresh(&st, motion, &shown, topic::ALL)?;
+    assert!(screen.surface(Slot::Bar(Island::Pill)).is_none());
+    st.told_on = Some(1);
+    st.cfg.alerts.card = smooth_core::config::Corner::TopRight;
+    st.detached.insert(Island::Pill, crate::floating::Placed { monitor: 2, ..Default::default() });
+    extra.step_aside(&st, motion, Side::Panel, None);
+    let now = Instant::now();
+    let ctx = extra.ctx;
+    let place = |st: &mut State, now| {
+        let size = views::bar::size(st, &gfx.shared, ctx, Island::Pill);
+        let r = layout::floating(ctx, st, size, prefs.position.as_ref());
+        let dock = crate::floating::Docked::at(r, ctx.w, ctx.h, None);
+        let alert = st.pill(2) == Pill::Toast;
+        let d = st.detached.get_mut(&Island::Pill).unwrap();
+        d.rest = r;
+        d.rect = d.widget.place(r, dock, (-1., -1.), alert, now);
+        d.rect
+    };
+    let rest = place(&mut st, now);
+    assert_eq!(place(&mut st, now + Duration::from_secs(1)).bottom(), 3.);
+    extra.refresh(&st, motion, &shown, topic::ALL)?;
+    assert!(extra.hit(&st, rest.cx(), 1.).is_none());
+    st.toast = Some(over(&st));
+    assert_eq!(st.pill(2), Pill::Toast);
+    assert_ne!(st.pill(1), Pill::Toast);
+    assert!(st.card(1).is_none() && st.card(2).is_none());
+    let alert = place(&mut st, now + Duration::from_secs(2));
+    assert!((alert.cx() - rest.cx()).abs() <= 1. && alert.y == rest.y && alert.h == 62.);
+    extra.pass_to_game(&st, true);
+    extra.refresh(&st, motion, &shown, topic::NOTES)?;
+    assert_eq!(extra.hit(&st, alert.cx(), alert.cy()).unwrap().0, Slot::Bar(Island::Pill));
+    assert!(extra.hit(&st, alert.cx(), extra.ctx.h - 2.).is_none());
+    extra.pass_to_game(&st, false);
+    st.toast = None;
+    assert_eq!(place(&mut st, now + Duration::from_secs(3)), rest);
+    assert_eq!(place(&mut st, now + Duration::from_secs(4)).bottom(), 3.);
+    shown.menu = Some(Panel { what: What::Menu(Menu::Floating(Some(Island::Pill))), monitor: 2, from: rect(400., 100., 0., 0.) });
+    extra.refresh(&st, motion, &shown, topic::VIEW)?;
+    let menu = extra.surface(Slot::Menu).unwrap().rect;
+    let (slot, p) = extra.hit(&st, menu.cx(), menu.bottom() - 24.).unwrap();
+    assert_eq!(slot, Slot::Menu);
+    let Act::Set(attach) = &extra.spot(slot, p.unwrap()).unwrap().0.act else { panic!("Missing return command") };
+    attach(&mut st.cfg);
+    st.detached.clear();
+    assert_eq!(st.islands_on(1).collect::<Vec<_>>(), original);
+    assert_eq!(st.cfg.floating.islands[&Island::Pill].position, prefs.position);
+    shown.menu = None;
+    extra.refresh(&st, motion, &shown, topic::ALL)?;
+    assert!(extra.surface(Slot::Bar(Island::Pill)).is_none());
+
+    // Compare the actual glass rectangles, not the extended Dock hit regions.
+    st.cfg.bar.distance = 2.;
+    st.cfg.bar.backing = Backing::Off;
+    let clock = Island::Status;
+    st.cfg.bar.edge = Edge::Bottom;
+    st.cfg.floating.islands.entry(clock).or_default().enabled = true;
+    let ctx = screen.ctx;
+    let size = views::bar::size(&st, &gfx.shared, ctx, clock);
+    let p = layout::dragged(ctx, &st, size, "test", ctx.w, ctx.h);
+    let r = layout::floating(ctx, &st, size, Some(&p));
+    st.detached.insert(clock, crate::floating::Placed { monitor: 1, rest: r, rect: r, ..Default::default() });
+    screen.refresh(&st, motion, &shown, topic::ALL)?;
+    let apps = screen.island(Island::Apps).unwrap();
+    let visible = screen.surface(Slot::Bar(clock)).unwrap().rect;
+    assert_eq!((visible.y, visible.bottom()), (apps.y, apps.bottom()));
+    assert_eq!((ctx.w - visible.right(), ctx.h - visible.bottom()), (5., 5.));
+    assert_eq!(screen.hit(&st, r.cx(), r.bottom() - 1.).unwrap().0, Slot::Bar(clock));
+    let d = st.detached.get_mut(&clock).unwrap();
+    d.rect = rect(apps.cx() - r.w / 2., ctx.h - r.h, r.w, r.h);
+    screen.refresh(&st, motion, &shown, topic::POSITION)?;
+    assert_eq!(screen.hit(&st, apps.cx(), ctx.h - 2.).unwrap().0, Slot::Bar(clock));
+    st.cfg.floating.options(Some(clock)).click_through = true;
+    screen.refresh(&st, motion, &shown, topic::ALL)?;
+    assert_eq!(screen.hit(&st, apps.cx(), ctx.h - 2.).unwrap().0, Slot::Bar(Island::Apps));
     Ok(())
 }
 
