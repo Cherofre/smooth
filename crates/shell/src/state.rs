@@ -586,7 +586,7 @@ pub struct Hint {
 }
 
 /// How long paused music stays in the pill, where one can go on with it.
-const SILENCE: Duration = Duration::from_secs(300);
+const SILENCE: Duration = Duration::from_secs(60);
 
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
@@ -1432,15 +1432,16 @@ impl State {
     }
     /// What it shows when nothing has just happened. That can last for hours.
     pub fn pill_rest(&self) -> Pill {
+        let music = self.music().filter(|t| !self.floating_music() && (t.playing || self.gives_way().is_none_or(|t| t > Instant::now())));
         if self.timer.is_some() {
             Pill::Timer
-        } else if !self.floating_music() && self.music().is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
+        } else if music.is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
             Pill::Media
         } else if let Some((start, title)) = self.next_event() {
             Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if !self.floating_music() && self.music().is_some() && self.gives_way().is_none_or(|t| t > Instant::now()) {
+        } else if music.is_some() {
             Pill::Media
         } else {
             Pill::Idle
@@ -1462,9 +1463,17 @@ impl State {
             (was.playing != is.playing).then_some(Duration::from_millis(1500))
         }
     }
-    /// When silent music leaves the pill to what the user has chosen to see there. The greeting has always waited for its end.
+    /// Count from the first paused update, even if the player keeps refreshing its metadata.
+    pub fn sync_pause(&mut self, now: Instant) {
+        if self.track.as_ref().is_some_and(|t| !t.playing) {
+            self.silent.get_or_insert(now);
+        } else {
+            self.silent = None;
+        }
+    }
+    /// Only the pill expires. Home and a pinned player keep the track.
     pub fn gives_way(&self) -> Option<Instant> {
-        self.silent.filter(|_| self.cfg.pill.at_rest != AtRest::Greeting).map(|t| t + SILENCE)
+        self.silent.map(|t| t + SILENCE)
     }
     /// What the pill of an upright bar tells in full once, and then in short. `None`: nothing, or something that says so itself.
     pub fn pill_news(&self) -> Option<String> {
@@ -1860,7 +1869,7 @@ pub mod tests {
         assert_eq!(st.pill(0), Pill::Idle);
     }
     #[test]
-    fn music_paused_in_the_pill_stays_there() {
+    fn pausing_with_the_pointer_keeps_the_controls_briefly() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         st.track = Some(track("player", false));
         st.events = vec![Event { title: "Dentist".into(), place: String::new(), start: st.now + 600, end: st.now + 1200, all_day: false, link: None }];
@@ -1874,14 +1883,27 @@ pub mod tests {
     fn silent_music_gives_way_to_what_was_chosen() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         st.track = Some(track("player", false));
-        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s));
-        st.silent = ago(400);
-        assert_eq!(st.pill(0), Pill::Media);
+        let now = Instant::now();
+        st.sync_pause(now - SILENCE);
+        st.sync_pause(now);
+        assert_eq!(st.gives_way(), Some(now));
+        assert_eq!(st.pill(0), Pill::Idle);
+        st.keys = Some(Keys { monitor: 1, width: 200.0, hold: true });
+        assert_eq!(st.pill(1), Pill::Idle);
+        st.keys = None;
         st.cfg.pill.at_rest = AtRest::Nothing;
         assert!(st.pill_away(0));
-        st.silent = ago(20);
+        st.track.as_mut().unwrap().playing = true;
+        st.sync_pause(now);
+        assert_eq!(st.gives_way(), None);
+        assert_eq!(st.pill(0), Pill::Media);
+        st.track.as_mut().unwrap().playing = false;
+        st.sync_pause(now);
+        assert_eq!(st.gives_way(), Some(now + Duration::from_secs(60)));
         assert_eq!((st.pill(0), st.pill_away(0)), (Pill::Media, false));
         st.track = None;
+        st.sync_pause(now);
+        assert_eq!(st.gives_way(), None);
         assert!(st.pill_away(0));
         st.volume_until = Some(Instant::now() + Duration::from_secs(60));
         assert!(!st.pill_away(0));

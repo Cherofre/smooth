@@ -202,13 +202,19 @@ fn sessions(d: &IMMDevice) -> Vec<Session> {
     out
 }
 
-/// On demand only. A paused DirectSound stream may stay active and silent for
-/// several seconds. Keep the last known state in that case. No audio capture.
-pub(crate) fn cloud_playing(pid: u32) -> Option<bool> {
+pub(crate) enum CloudSignal {
+    Audible,
+    Quiet,
+    Inactive,
+}
+
+/// On demand only. A paused DirectSound stream can remain active with zero peaks.
+/// Distinguish a quiet meter from a failed reading. No audio capture.
+pub(crate) fn cloud_signal(pid: u32) -> Option<CloudSignal> {
     let e = enumerator().ok()?;
     let exe = process_path(pid)?;
     let devices = unsafe { e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()? };
-    let mut live = false;
+    let mut signal = CloudSignal::Inactive;
     for i in 0..unsafe { devices.GetCount().ok()? } {
         let Ok(d) = (unsafe { devices.Item(i) }) else { continue };
         for (c, _, path) in controls(&d).unwrap_or_default() {
@@ -216,16 +222,17 @@ pub(crate) fn cloud_playing(pid: u32) -> Option<bool> {
                 continue;
             }
             unsafe {
-                if c.GetState().ok() == Some(AudioSessionStateActive) {
-                    live = true;
-                    if c.cast::<IAudioMeterInformation>().and_then(|m| m.GetPeakValue()).is_ok_and(|v| v > 0.00001) {
-                        return Some(true);
+                if c.GetState().ok()? == AudioSessionStateActive {
+                    let peak = c.cast::<IAudioMeterInformation>().and_then(|m| m.GetPeakValue()).ok()?;
+                    if peak > 0.00001 {
+                        return Some(CloudSignal::Audible);
                     }
+                    signal = CloudSignal::Quiet;
                 }
             }
         }
     }
-    (!live).then_some(false)
+    Some(signal)
 }
 
 /// Tracks which programs use a microphone.

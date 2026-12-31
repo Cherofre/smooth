@@ -260,3 +260,22 @@ fn caption_is_a_player_beside_a_browser_but_never_duplicates_netease() {
     st.cfg.pill.cloudmusic = false;
     assert!(st.caption_source().is_none());
 }
+
+#[test]
+fn paused_caption_expires_only_in_the_pill_and_can_resume_the_same_song() {
+    let mut st = State::new(Default::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "zh-cn", accent: None });
+    st.wins.push(os::wins::Win { hwnd: 3, pid: 4, exe: "cloudmusic.exe".into(), title: "A - Artist".into(), aumid: String::new(), minimized: true, monitor: 1 });
+    assert!(st.refresh_caption());
+    let now = Instant::now();
+    st.sync_pause(now - super::SILENCE);
+    assert!(!st.refresh_caption());
+    st.sync_pause(now);
+    assert_eq!(st.pill(1), Pill::Idle);
+    assert_eq!(st.pill(2), Pill::Idle);
+    st.cfg.home.floating_music = true;
+    assert!(st.floating_music());
+    st.cfg.home.floating_music = false;
+    st.track.as_mut().unwrap().playing = true;
+    st.sync_pause(now);
+    assert_eq!(st.pill(1), Pill::Media);
+}

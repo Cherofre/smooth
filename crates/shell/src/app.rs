@@ -713,6 +713,11 @@ impl App {
             if self.dirty & topic::TRAY != 0 {
                 self.check_tray();
             }
+            // Native sessions, caption-only players and optimistic button clicks
+            // all meet here before computing the pill and its next deadline.
+            if self.dirty & topic::MEDIA != 0 {
+                self.st.sync_pause(Instant::now());
+            }
             self.tell();
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
@@ -883,10 +888,7 @@ impl App {
         }
         // The second hand: a running timer, or a song that is being looked at.
         let card = self.music_card();
-        // Verify pause/resume only while our player is visible. Never poll the database here.
-        if self.st.cloud.is_some() && self.visible && (card || self.shown.music.is_some() || self.sees_music()) && !self.waiting(Tick::Cloud) {
-            self.after(Tick::Cloud, 5000);
-        }
+        self.watch_cloud();
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing && t.duration > 0.0);
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
@@ -1704,7 +1706,6 @@ impl App {
                 s.land(Island::Pill, self.motion);
             }
         }
-        st.silent = t.as_ref().filter(|t| !t.playing).map(|_| st.silent.unwrap_or_else(Instant::now));
         fn identity(t: &media::Track) -> (&str, &str, &str, bool) {
             (&t.app, &t.title, &t.artist, t.sources == 0)
         }
@@ -1758,6 +1759,9 @@ impl App {
                 }
                 if r.key != Control::Read {
                     self.after(Tick::Cloud, 1800);
+                } else if !changed {
+                    // Unchanged samples cause no repaint and therefore no demand() call.
+                    self.watch_cloud();
                 }
             }
             Msg::Players(players) => {
@@ -2431,13 +2435,23 @@ impl App {
         let next = self.st.lyrics.as_ref()?.iter().find(|l| l.at > now)?;
         Some(((next.at - now) * 1000.0) as u64 + 5)
     }
+    /// A caption-only player can resume the same song without a window title event.
+    fn watch_cloud(&mut self) {
+        if !self.visible || self.st.cloud.is_none() || self.waiting(Tick::Cloud) {
+            return;
+        }
+        if self.music_card() || self.shown.music.is_some() || self.sees_music() {
+            self.after(Tick::Cloud, 5000);
+        } else if self.st.music().is_some() && !self.st.floating_music() && self.visible_pill(|id| self.st.cfg.floating.detached(Island::Pill) || self.st.islands_on(id).any(|i| i == Island::Pill)) {
+            self.after(Tick::Cloud, 10000);
+        }
+    }
+    fn visible_pill(&self, accepts: impl Fn(isize) -> bool) -> bool {
+        self.visible && self.screens.iter().any(|s| self.st.detached.get(&Island::Pill).map_or_else(|| s.side.shows(Island::Pill), |d| d.monitor == s.m.id && !d.widget.hidden) && accepts(s.m.id))
+    }
     /// Can music be seen in the pill of some screen? Next to a game it can, on another one.
     fn sees_music(&self) -> bool {
-        self.visible
-            && self
-                .screens
-                .iter()
-                .any(|s| self.st.detached.get(&Island::Pill).map_or_else(|| s.side.shows(Island::Pill), |d| d.monitor == s.m.id && !d.widget.hidden) && self.st.pill(s.m.id) == Pill::Media)
+        self.visible_pill(|id| self.st.pill(id) == Pill::Media)
     }
     /// Whether somebody can see in the pill how far the song is.
     fn progress(&self) -> bool {

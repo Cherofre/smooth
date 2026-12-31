@@ -405,6 +405,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Players>, post_cloud:
         }));
         let mut watch: Option<Watch> = None;
         let mut picked = None;
+        let mut probe = crate::cloudmusic::Probe::default();
         let (mut caption, mut picked_caption) = (false, false);
         let mut song = (String::new(), String::new(), None);
         // Has a missing cover been asked for a second time?
@@ -435,7 +436,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Players>, post_cloud:
                     .collect();
             }
             if let Some(Cmd::Cloud(target, key)) = wish {
-                post_cloud(crate::cloudmusic::dispatch(&m, target, key, sent));
+                post_cloud(probe.dispatch(&m, target, key, sent));
             }
             let select = matches!(wish, Some(Cmd::Source(_) | Cmd::PickCaption | Cmd::Caption(_) | Cmd::Automatic));
             if news.sessions || news.players || news.song || select {
